@@ -5,21 +5,53 @@ ESPHome, built with the ESP-IDF framework. Last built with ESPHome 2026.11.
 | File | |
 |---|---|
 | `grocy-reader.yaml` | The firmware |
-| `includes/grocy_helpers.h` | Date parsing, URL encoding and number formatting. Plain C++, no ESPHome dependencies. |
+| `components/grocy_helpers/` | Date parsing, URL encoding, number formatting, accent-free search and the offline queue. Plain C++ in `grocy_helpers.h`, packaged as an ESPHome external component that the firmware fetches from GitHub. |
 | `secrets.example.yaml` | What goes in `secrets.yaml` |
 | `extras/grocy-reader-debug.yaml` | Diagnostic build, see below |
 
 ## Setup
 
-1. Copy `grocy-reader.yaml` and the `includes/` folder into your ESPHome config directory.
-2. Add the entries from `secrets.example.yaml` to your `secrets.yaml`:
+The easiest way is a short file in your ESPHome config directory that pulls the firmware from
+GitHub, so every build uses the latest version. Save it as `grocy-reader.yaml`:
+
+```yaml
+substitutions:
+  name: grocy-reader
+  helpers_refresh: 0s            # fetch the helper code at every build too, so it matches
+  # anything else from the substitutions at the top of the firmware, e.g.
+  # currency: "€"
+
+packages:
+  grocy_reader:
+    url: https://github.com/Dinth/grocy-reader
+    ref: main
+    files: [firmware/grocy-reader.yaml]
+    refresh: 0s                  # fetch again at every build
+
+wifi:
+  use_address: 192.168.1.50      # optional, see Network below
+```
+
+Your own settings go in this file: it's merged over the firmware, so a key here wins. ESPHome
+fetches the firmware when it validates or builds, and the helper code with it (also from GitHub).
+It doesn't flash by itself: press Install in ESPHome when you want the new version on the unit.
+
+To pin a known-good version instead of following `main`, set `ref:` to a tag or commit.
+
+Or copy `grocy-reader.yaml` into your ESPHome config directory and edit it there.
+
+Either way:
+
+1. Add the entries from `secrets.example.yaml` to your `secrets.yaml`:
    - `wifi_ssid`, `wifi_password`
    - `grocy_reader__grocy_url`: your Grocy base URL, no trailing slash
    - `grocy_reader__grocy_api_key`: from Grocy, under Settings > Manage API keys
    - `grocy_reader__api_key`: ESPHome API encryption key (`openssl rand -base64 32`)
    - `grocy_reader__ap_password`: fallback hotspot and web page password
-3. Check the `substitutions:` at the top: currency, timezone, auto-save delay and so on.
-4. Flash it over USB the first time. Use the port marked **USB**; that's also where the logs go.
+2. Check the `substitutions:` at the top: currency, timezone, and the starting values of the
+   settings (auto-save delay, screen sleep, repeat-scan window, "due soon" days). Those can be
+   changed later on the device's web page without reflashing.
+3. Flash it over USB the first time. Use the port marked **USB**; that's also where the logs go.
    After that it updates over Wi-Fi (the rocker has to be on).
 
 The scanner sets itself up a few seconds after the first start: serial output, 9600 baud and the
@@ -28,8 +60,16 @@ scan mode. Look for `Scanner answered at 9600 baud` in the log.
 ## Network
 
 The ESP has to reach Grocy over HTTP(S). If they're on different VLANs, allow the ESP's address
-to Grocy's port. A blocked connection shows up as `HTTP Request failed: ESP_ERR_TIMEOUT` and
-"Grocy unreachable" on the screen.
+to Grocy's port. A blocked connection shows up as `HTTP Request failed: ESP_ERR_TIMEOUT` in the
+log; saves then wait on the unit ("3 waiting") until Grocy answers.
+
+The unit freezes (screen, keys, knob) while it waits for Grocy, so the HTTP timeout is 2 s
+(`timeout:` under `http_request:`). Raise it if your Grocy is slow or reached over the internet.
+
+In the background, while nobody's using it, the unit asks Grocy for: the overview for the idle
+screen (`/api/stock/volatile`, every 5 minutes), and a copy of the storage places, products and
+barcodes (`/api/objects/...`, every 30 minutes, one page a second). The API key needs read access
+to those, which a normal Grocy API key has.
 
 `verify_ssl` is off, so self-signed certificates work.
 
@@ -52,7 +92,8 @@ and set `use_address` under `wifi:`.
 ## Debug build
 
 `extras/grocy-reader-debug.yaml` is the same firmware with extra checks, for when the wiring isn't
-behaving. Put it next to `grocy-reader.yaml` (it uses the same `includes/` and secrets) and flash it.
+behaving. Flash it the same way as the normal build (it uses the same secrets); as a package, use
+`files: [firmware/extras/grocy-reader-debug.yaml]`.
 Every 10 seconds it logs a status report: Wi-Fi, the state of the I²C lines, the keypad board,
 touch, screen, rocker, scanner line, backlight and chip temperature. It also:
 

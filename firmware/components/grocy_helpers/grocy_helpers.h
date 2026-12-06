@@ -1,0 +1,342 @@
+// Helpers for grocy-reader.yaml: pure functions, no ESPHome dependencies,
+// so they can be unit-tested on a PC (the RTC buffer at the end is ESP only).
+#pragma once
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace grocy {
+
+inline bool leap(int y) { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
+
+inline int month_days(int y, int m) {
+  static const int d[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  return (m == 2 && leap(y)) ? 29 : d[m - 1];
+}
+
+inline bool valid_date(int y, int m, int d) {
+  return y >= 2000 && y <= 2999 && m >= 1 && m <= 12 && d >= 1 && d <= month_days(y, m);
+}
+
+inline std::string ymd(int y, int m, int d) {
+  char b[16];
+  snprintf(b, sizeof b, "%04d-%02d-%02d", y, m, d);
+  return b;
+}
+
+// Today + n days, calendar-correct.
+inline std::string add_days(int y, int m, int d, int n) {
+  struct tm t = {};
+  t.tm_year = y - 1900;
+  t.tm_mon = m - 1;
+  t.tm_mday = d + n;
+  t.tm_hour = 12;   // midday, so DST changes can't push the date over
+  mktime(&t);
+  return ymd(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+}
+
+// Keypad digits -> Grocy date "YYYY-MM-DD". Returns "" when invalid.
+//   1-3 digits : days from today            7       -> today + 7
+//   4 digits   : DDMM (this year, or next   2510    -> 25 Oct
+//                year if already past)
+//   6 digits   : DDMMYY                     251026
+//   8 digits   : DDMMYYYY                   25102026
+inline std::string entry_to_date(const std::string &e, int ty, int tm, int td) {
+  if (e.empty()) return "";
+  for (char c : e)
+    if (c < '0' || c > '9') return "";
+  const size_t n = e.size();
+  if (n <= 3) return add_days(ty, tm, td, atoi(e.c_str()));
+  if (n != 4 && n != 6 && n != 8) return "";
+  int d = atoi(e.substr(0, 2).c_str());
+  int m = atoi(e.substr(2, 2).c_str());
+  int y;
+  if (n == 4) {
+    y = ty;
+    if (m < tm || (m == tm && d < td)) y++;
+  } else if (n == 6) {
+    y = 2000 + atoi(e.substr(4, 2).c_str());
+  } else {
+    y = atoi(e.substr(4, 4).c_str());
+  }
+  return valid_date(y, m, d) ? ymd(y, m, d) : "";
+}
+
+// "YYYY-MM-DD" -> y, m, d. False if malformed or the "never" date.
+inline bool parse_iso(const std::string &s, int &y, int &m, int &d) {
+  if (s.size() != 10 || s[4] != '-' || s[7] != '-') return false;
+  y = atoi(s.substr(0, 4).c_str());
+  m = atoi(s.substr(5, 2).c_str());
+  d = atoi(s.substr(8, 2).c_str());
+  return y < 2999 && valid_date(y, m, d);
+}
+
+// "DDMMYYYY" (exactly 8 digits) -> y, m, d
+inline bool parse_ddmmyyyy(const std::string &e, int &y, int &m, int &d) {
+  if (e.size() != 8) return false;
+  for (char c : e)
+    if (c < '0' || c > '9') return false;
+  d = atoi(e.substr(0, 2).c_str());
+  m = atoi(e.substr(2, 2).c_str());
+  y = atoi(e.substr(4, 4).c_str());
+  return valid_date(y, m, d);
+}
+
+// "2026-10-25" -> "25102026"
+inline std::string iso_to_ddmmyyyy(const std::string &s) {
+  if (s.size() != 10) return "";
+  return s.substr(8, 2) + s.substr(5, 2) + s.substr(0, 4);
+}
+
+// "25102026" -> "25/10/2026" (anything else unchanged)
+inline std::string pretty_entry_date(const std::string &e) {
+  if (e.size() != 8) return e;
+  return e.substr(0, 2) + "/" + e.substr(2, 2) + "/" + e.substr(4);
+}
+
+// "2026-10-25" -> "25/10/26";  "2999-12-31" -> "never"
+inline std::string short_date(const std::string &s) {
+  if (s.size() != 10) return s;
+  if (s.compare(0, 4, "2999") == 0) return "never";
+  return s.substr(8, 2) + "/" + s.substr(5, 2) + "/" + s.substr(2, 2);
+}
+
+// 1 -> "1", 0.5 -> "0.5", 1.25 -> "1.25"
+inline std::string num(float v) {
+  char b[24];
+  snprintf(b, sizeof b, "%g", v);
+  return b;
+}
+
+inline std::string money(float v) {
+  char b[24];
+  snprintf(b, sizeof b, "%.2f", v);
+  return b;
+}
+
+// Make a barcode safe to put in a URL path (letters, digits, - _ . ~ stay as they are).
+inline std::string url_encode(const std::string &s) {
+  std::string out;
+  char b[4];
+  for (unsigned char c : s) {
+    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+        c == '-' || c == '_' || c == '.' || c == '~') out += (char) c;
+    else { snprintf(b, sizeof b, "%%%02X", c); out += b; }
+  }
+  return out;
+}
+
+// Trim a UTF-8 string by one code point from the end.
+inline void pop_utf8(std::string &s) {
+  while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0xC0) == 0x80) s.pop_back();
+  if (!s.empty()) s.pop_back();
+}
+
+// Whole days from today (ty-tm-td) to an ISO date: 0 = today, 1 = tomorrow, -2 = two days ago.
+// 99999 for "never" (2999-12-31) or anything unreadable.
+inline int days_until(const std::string &iso, int ty, int tm, int td) {
+  int y, m, d;
+  if (!parse_iso(iso, y, m, d)) return 99999;
+  struct tm a = {}, b = {};
+  a.tm_year = y - 1900;  a.tm_mon = m - 1;  a.tm_mday = d;  a.tm_hour = 12;
+  b.tm_year = ty - 1900; b.tm_mon = tm - 1; b.tm_mday = td; b.tm_hour = 12;
+  const double s = difftime(mktime(&a), mktime(&b));
+  return (int) (s >= 0 ? (s + 43200) / 86400 : (s - 43200) / 86400);
+}
+
+// Default best-before days for a purchase going to a place: a product that normally lives
+// outside the freezer gets its "after freezing" days when it goes into one (if it has them).
+// -1 = never.
+inline int eff_bb_days(int def_days, int freeze_days, bool default_is_freezer, bool to_freezer) {
+  return (to_freezer && !default_is_freezer && freeze_days != 0) ? freeze_days : def_days;
+}
+
+// ── Accent-free matching ─────────────────────────────────────
+// Lower case, with accents taken off: "Żółty Ser" -> "zolty ser". Covers Latin-1 and
+// Latin Extended-A (Polish, German, French, Czech ...); anything else is kept as it is.
+inline std::string fold(const std::string &s) {
+  // base letter for U+00C0..U+00FF, then U+0100..U+017F
+  static const char L1[] = "aaaaaaaceeeeiiiidnooooo ouuuuytsaaaaaaaceeeeiiiidnooooo ouuuuyty";
+  static const char LA[] =
+      "aaaaaa" "cccccccc" "dddd" "eeeeeeeeee" "gggggggg" "hhhh" "iiiiiiiiii" "ii" "jj" "kkk"
+      "llllllllll" "nnnnnnnnn" "oooooo" "oo" "rrrrrr" "ssssssss" "tttttt" "uuuuuuuuuuuu" "ww"
+      "yyy" "zzzzzz" "s";
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size();) {
+    const unsigned char c = s[i];
+    if (c < 0x80) {
+      out += (char) ((c >= 'A' && c <= 'Z') ? c + 32 : c);
+      i++;
+      continue;
+    }
+    size_t n = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;
+    if (i + n > s.size()) n = s.size() - i;
+    if (n == 2) {
+      const unsigned cp = ((c & 0x1F) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3F);
+      if (cp >= 0xC0 && cp <= 0xFF) { out += L1[cp - 0xC0]; i += 2; continue; }
+      if (cp >= 0x100 && cp <= 0x17F) { out += LA[cp - 0x100]; i += 2; continue; }
+    }
+    out.append(s, i, n);
+    i += n;
+  }
+  return out;
+}
+
+struct Product {
+  int id;
+  std::string name;
+};
+
+// How well a product name matches what was typed: -1 no match, 0 the name starts with it,
+// 1 a word in the name starts with it, 2 it's somewhere in the middle. Every word typed has
+// to be in the name, in any order. Both arguments already folded.
+inline int match_rank(const std::string &name, const std::string &query) {
+  int rank = -1;
+  size_t i = 0;
+  bool first = true;
+  while (i < query.size()) {
+    while (i < query.size() && query[i] == ' ') i++;
+    size_t j = query.find(' ', i);
+    if (j == std::string::npos) j = query.size();
+    if (j > i) {
+      const std::string w = query.substr(i, j - i);
+      size_t p = name.find(w);
+      if (p == std::string::npos) return -1;
+      if (first) {
+        rank = 2;
+        for (; p != std::string::npos; p = name.find(w, p + 1)) {
+          if (p == 0) { rank = 0; break; }
+          if (name[p - 1] == ' ' || name[p - 1] == '-' || name[p - 1] == '(') rank = 1;
+        }
+        first = false;
+      }
+    }
+    i = j;
+  }
+  return rank;
+}
+
+// Up to max products matching the query, best first, A-Z within each rank (the list is kept
+// sorted A-Z). Returns positions in the list.
+inline std::vector<size_t> find_products(const std::vector<Product> &list, const std::string &query,
+                                         size_t max) {
+  const std::string q = fold(query);
+  std::vector<size_t> best[3];
+  for (size_t n = 0; n < list.size(); n++) {
+    const int r = match_rank(fold(list[n].name), q);
+    if (r >= 0 && best[r].size() < max) best[r].push_back(n);
+  }
+  std::vector<size_t> out;
+  for (auto &b : best)
+    for (size_t n : b)
+      if (out.size() < max) out.push_back(n);
+  return out;
+}
+
+// A-Z, ignoring case and accents
+inline void sort_products(std::vector<Product> &list) {
+  std::sort(list.begin(), list.end(),
+            [](const Product &a, const Product &b) { return fold(a.name) < fold(b.name); });
+}
+
+// ── A save on its way to Grocy (kept in a queue while Grocy can't be reached) ──
+enum Action { CONSUME = 0, SPOILED = 1, PURCHASE = 2, OPEN = 3, INVENTORY = 4 };
+
+struct Save {
+  int action = CONSUME;
+  int pid = 0;            // Grocy product id, 0 = go by barcode
+  std::string code;       // barcode, when pid is 0
+  std::string name;       // for the screen
+  float qty = 1;          // amount; for INVENTORY the new total
+  float price = -1;       // < 0 = not set
+  std::string bbd;        // best before, "" = product default
+  int loc = 0;            // location id, 0 = product default
+};
+
+// "+2 Milk", "-1 Milk", "spoiled 1 Milk", "opened 1 Milk", "Milk: count 5"
+inline std::string describe(const Save &s) {
+  switch (s.action) {
+    case PURCHASE: return "+" + num(s.qty) + " " + s.name;
+    case SPOILED: return "spoiled " + num(s.qty) + " " + s.name;
+    case OPEN: return "opened " + num(s.qty) + " " + s.name;
+    case INVENTORY: return s.name + ": count " + num(s.qty);
+    default: return "-" + num(s.qty) + " " + s.name;
+  }
+}
+
+// The queue as text, so it can be kept through deep sleep: fields split by 0x1F, saves by 0x1E.
+// Names are cut to 40 bytes. Saves that don't fit in max bytes are left out (the newest ones).
+inline std::string pack_saves(const std::vector<Save> &q, size_t max) {
+  std::string out;
+  for (const Save &s : q) {
+    std::string name = s.name;
+    while (name.size() > 40) pop_utf8(name);
+    char b[64];
+    snprintf(b, sizeof b, "%d\x1F%d\x1F%g\x1F%g\x1F%d\x1F", s.action, s.pid, s.qty, s.price, s.loc);
+    std::string rec = std::string(b) + s.code + "\x1F" + s.bbd + "\x1F" + name + "\x1E";
+    if (out.size() + rec.size() > max) break;
+    out += rec;
+  }
+  return out;
+}
+
+inline std::vector<Save> unpack_saves(const std::string &txt) {
+  std::vector<Save> q;
+  size_t i = 0;
+  while (i < txt.size()) {
+    size_t e = txt.find('\x1E', i);
+    if (e == std::string::npos) break;
+    std::vector<std::string> f;
+    size_t a = i;
+    while (a <= e) {
+      size_t b = txt.find('\x1F', a);
+      if (b == std::string::npos || b > e) b = e;
+      f.push_back(txt.substr(a, b - a));
+      a = b + 1;
+    }
+    if (f.size() == 8) {
+      Save s;
+      s.action = atoi(f[0].c_str());
+      s.pid = atoi(f[1].c_str());
+      s.qty = (float) atof(f[2].c_str());
+      s.price = (float) atof(f[3].c_str());
+      s.loc = atoi(f[4].c_str());
+      s.code = f[5];
+      s.bbd = f[6];
+      s.name = f[7];
+      if (s.action >= CONSUME && s.action <= INVENTORY && (s.pid > 0 || !s.code.empty())) q.push_back(s);
+    }
+    i = e + 1;
+  }
+  return q;
+}
+
+// Runtime state used by grocy-reader.yaml. Kept here rather than as ESPHome globals, which are
+// declared before this header is included and so can't use its types.
+inline Save save_now;                      // the save being sent
+inline std::vector<Save> queue;            // saves waiting for Grocy, oldest first
+inline std::vector<Product> products;      // copy of Grocy's active products, A-Z
+inline std::vector<Product> new_products;  // the next copy, while it loads
+
+}  // namespace grocy
+
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+// Saves waiting for Grocy, kept through deep sleep (the rocker) in RTC memory.
+// Lost if the power is cut.
+namespace grocy {
+struct RtcQueue {
+  uint32_t magic;
+  uint32_t len;
+  char data[2040];
+};
+static RTC_NOINIT_ATTR RtcQueue rtc_queue;
+static const uint32_t RTC_QUEUE_MAGIC = 0x47524F51;   // "GROQ"
+}  // namespace grocy
+#endif
