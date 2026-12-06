@@ -27,7 +27,7 @@ inline bool valid_date(int y, int m, int d) {
 }
 
 inline std::string ymd(int y, int m, int d) {
-  char b[16];
+  char b[40];   // room for any int, so the compiler doesn't warn about truncation
   snprintf(b, sizeof b, "%04d-%02d-%02d", y, m, d);
   return b;
 }

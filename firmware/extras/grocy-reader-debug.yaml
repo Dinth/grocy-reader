@@ -336,7 +336,9 @@ uart:
           std::string code;
           for (auto b : bytes) if (b > 0x20 && b < 0x7F) code += (char) b;   // printable, no spaces
           if (code.size() < 4) {
-            if (!code.empty()) ESP_LOGD("scanner", "Ignored '%s' (too short for a barcode)", code.c_str());
+            if (!code.empty()) {
+              ESP_LOGD("scanner", "Ignored '%s' (too short for a barcode)", code.c_str());
+            }
             return;
           }
           uint32_t now = millis();
