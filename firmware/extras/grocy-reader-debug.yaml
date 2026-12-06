@@ -1,0 +1,1554 @@
+# ============================================================================
+#  DEBUG BUILD: same as grocy-reader.yaml, plus
+#   - a status report in the log every 10 s (Wi-Fi, I2C lines, keypad board,
+#     touch, screen, rocker, scanner line, backlight, temperature)
+#   - wire tests for the keypad (which PCF8574 pins a key joins) and the knob push
+#   - everything the scanner sends, as hex
+#   - live log in a browser at http://<device-ip>/ (no password, local use only)
+#   - the rocker does NOT put the unit to sleep, so it can always be read
+#  Put it next to grocy-reader.yaml (it uses the same includes/ and secrets.yaml)
+#  and flash the normal build again once things work.
+# ============================================================================
+# Grocy Reader: barcode scanner terminal for Grocy (ESPHome)
+#
+# Hardware: ESP32-S3-DevKitC-1 (N16R8), GROW GM861 scanner, 3.5" ST7796 SPI screen
+# with FT6336 touch, 4x4 keypad on a PCF8574, KY-040 encoder, 3x WS2812B,
+# passive buzzer, rocker switch. Wiring and build notes: docs/ in the repo.
+#
+# Basic use
+#   Turn the knob to pick a mode: - consume, X spoiled, + purchase.
+#   Scan something. It is looked up in Grocy and shown on screen, and saved
+#   after auto_save_s seconds unless you press a key first.
+#     number    amount (* = decimal point)
+#     A         price per unit (purchase only)
+#     B         best before: 7 = in 7 days, 2510 = 25 Oct, 251026 = full date, * = never
+#     C         amount
+#     D         delete a digit / leave the field / cancel the item
+#     # / knob  finish the field, then save
+#   No barcode? Press A (or tap the screen) with nothing staged and type part of
+#   the name phone-style: 2 = abc, 3 = def ... 0 = space. Pick with A/B/C.
+#   Long knob press cancels. Holding the knob 2-6 s with nothing on screen steps
+#   through the scanner modes; ~8 s reruns the scanner setup.
+#
+# Pins (all on the edge next to the port marked USB)
+#   GPIO14 LCD_CS   GPIO13 DC    GPIO12 MOSI   GPIO11 SCK   GPIO10 backlight
+#   GPIO9  LEDs     GPIO8 buzzer GPIO18 SDA    GPIO17 SCL
+#   GPIO16 knob CLK GPIO15 DT    GPIO7 SW
+#   GPIO6  scanner TX -> ESP RX  GPIO5 ESP TX -> 1k -> scanner RX
+#   GPIO4  rocker sense (10k from the scanner side of the rocker), also the wake pin
+#
+# secrets.yaml needs: wifi_ssid, wifi_password, grocy_reader__grocy_url,
+#   grocy_reader__grocy_api_key, grocy_reader__api_key, grocy_reader__ap_password
+#   (see secrets.example.yaml)
+# ─────────────────────────────────────────────────────────────
+
+substitutions:
+  name: grocy-reader
+  friendly_name: Grocy Reader
+  grocy_url: !secret grocy_reader__grocy_url   # no trailing slash
+  currency: "£"
+  timezone: "Europe/London"
+  auto_save_s: "4"         # 0 = always wait for #
+  dedupe_ms: "3000"
+  scanner_baud: "9600"     # Scanner setup reports it if your scanner uses another speed
+  enc_steps_per_click: "1" # set to 2 if one click moves two steps
+  sleep_after_s: "120"
+  screen_rotation: "90"    # set to 270 if the picture is upside down
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  includes:
+    - includes/grocy_helpers.h
+  on_boot:
+    # Release the backlight pin held low through deep sleep, before the backlight output starts.
+    - priority: 1000
+      then:
+        - lambda: 'gpio_hold_dis(GPIO_NUM_10);'
+    - priority: -100
+      then:
+        - lambda: |-
+            id(g_ready) = true;
+            ESP_LOGI("grocy", "MAC address: %s", get_mac_address_pretty().c_str());
+        - light.turn_on:
+            id: mode_leds
+            effect: "Mode"
+        - script.execute:
+            id: set_mode
+            m: !lambda "return id(g_mode);"
+        - script.execute: wake
+        # Rocker already off at start-up: go back to sleep (power_off waits 2 s and checks again)
+        - script.execute: power_off
+        - script.execute: scanner_auto_setup
+
+# Board: ESP32-S3-DevKitC-1 with the WROOM-1 N16R8 module (16 MB flash, 8 MB octal PSRAM)
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+# 8 MB of extra RAM: the screen gets a whole-frame buffer and redraws in one go.
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+  hardware_uart: USB_SERIAL_JTAG   # logs go out through the port marked USB (use UART0 for the COM port)
+  level: DEBUG
+  logs:
+    wifi: INFO
+
+api:
+  encryption:
+    key: !secret grocy_reader__api_key
+  # Without this the device reboots every 15 min if Home Assistant isn't connected.
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # If mDNS doesn't reach the device (e.g. it's on another VLAN), give it a fixed
+  # DHCP lease and put the address here so OTA and logs still work.
+  # use_address: 192.168.1.50
+  # Stay on the access point it joined instead of hopping between your mesh
+  # nodes every few minutes; each hop is a fresh login.
+  post_connect_roaming: false
+  # Mains powered: no need for the radio to nap between packets. Steadier link.
+  power_save_mode: none
+  ap:
+    ssid: Grocy Reader Fallback Hotspot
+    password: !secret grocy_reader__ap_password
+  on_connect:
+    - lambda: 'if (id(g_state) == 0) id(g_status) = "Ready";'
+    - script.execute: wake
+  on_disconnect:
+    - lambda: 'id(g_status) = "Wi-Fi lost...";'
+    - script.execute: wake
+
+captive_portal:
+
+web_server:              # DEBUG: live log at http://<device IP>/
+  port: 80
+  version: 3
+  local: true
+  log: true
+
+time:
+  - platform: sntp
+    id: sntp_clock
+    timezone: ${timezone}
+
+http_request:
+  timeout: 5s
+  verify_ssl: false        # set true if Grocy is on https with a valid cert
+
+globals:
+  - { id: g_kp_dead, type: int, restore_value: no, initial_value: '-1' }   # DEBUG: keypad pins that can't pull low
+  - { id: g_rocker_ms, type: uint32_t, restore_value: no, initial_value: '0' }   # when the rocker last moved
+  # 0 idle · 1 looking up · 2 staged (waiting) · 3 saving · 4 finding a product by name
+  - { id: g_state,     type: int,         initial_value: "0" }
+  - { id: g_mode,      type: int,         initial_value: "0", restore_value: true }   # 0 consume · 1 spoiled · 2 purchase
+  - { id: g_enc_acc,   type: int,         initial_value: "0" }
+  - { id: g_scan_mode, type: int,         initial_value: "0" }
+  - { id: g_code,      type: std::string }
+  # find a product by name (for items without a readable barcode)
+  - { id: g_pid,        type: int,         initial_value: "0" }   # >0: staged item picked by name (Grocy product id)
+  - { id: g_query,      type: std::string }                       # text typed on the touch keyboard
+  - { id: g_search_q,   type: std::string }                       # text the running search is for
+  - { id: g_search_msg, type: std::string }                       # "Searching...", "No product matches", ...
+  - { id: g_search_due, type: uint32_t,    initial_value: "0" }   # when to search (0 = nothing to do)
+  - { id: g_hit_ids,    type: std::vector<int> }
+  - { id: g_hit_names,  type: std::vector<std::string> }
+  - { id: g_mt_key,     type: int,         initial_value: "-1" }  # phone-style typing: last letter key
+  - { id: g_mt_idx,     type: int,         initial_value: "0" }   #   which of its letters is showing
+  - { id: g_mt_t,       type: uint32_t,    initial_value: "0" }   #   when it was pressed
+  - { id: g_pending,   type: std::string }                        # a scan waiting its turn
+  - { id: g_name,      type: std::string, initial_value: '"Scan an item"' }
+  - { id: g_status,    type: std::string, initial_value: '"Starting..."' }
+  - { id: g_stock,     type: float,       initial_value: "0" }
+  - { id: g_unit,      type: std::string }
+  - { id: g_unit_pl,   type: std::string }
+  - { id: g_def_bb,    type: int,         initial_value: "0" }   # product default best-before days
+  # staged values
+  - { id: g_qty,       type: float,       initial_value: "1" }
+  - { id: g_price,     type: float,       initial_value: "-1" }  # <0 = not set
+  - { id: g_bbd,       type: std::string }                        # "" = product default
+  - { id: g_field,     type: int,         initial_value: "0" }   # 0 none · 1 price · 2 date · 3 qty
+  - { id: g_entry,     type: std::string }
+  - { id: g_touched,   type: bool,        initial_value: "false" }
+  - { id: g_stage_t,   type: uint32_t,    initial_value: "0" }
+  # housekeeping
+  - { id: g_last_time, type: uint32_t,    initial_value: "0" }
+  - { id: g_last_act,  type: uint32_t,    initial_value: "0" }
+  - { id: g_disp_on,   type: bool,        initial_value: "true" }
+  - { id: g_ready,     type: bool,        initial_value: "false" }
+  - { id: g_dirty,     type: bool,        initial_value: "false" }  # screen needs a redraw (done by the 60 ms interval)
+  - { id: g_flash_until, type: uint32_t,  initial_value: "0" }
+  - { id: g_flash_ok,  type: bool,        initial_value: "true" }
+  - { id: g_cfg_wait,  type: int,         initial_value: "0" }   # 0x100 probing · 0x0D reading output setting
+  - { id: g_cfg_try,   type: int,         initial_value: "0" }
+  - { id: g_cfg_probe, type: uint32_t,    initial_value: "0" }   # baud rate being tried
+  - { id: g_cfg_baud,  type: uint32_t,    initial_value: "0" }   # baud rate the scanner answered on
+  - { id: g_cfg_inv,   type: bool,        initial_value: "false" } # trying inverted signals
+  - { id: g_cfg_inv_ok, type: bool,       initial_value: "false" } # scanner answered with inverted signals
+  - { id: g_cfg_mode,  type: int,         initial_value: "-1" }  # mode setting (zone 0x0000) the scanner reported
+  - { id: scanner_mode_byte, type: int,   initial_value: "0xD7" } # mode to write, from the "Scanner mode" setting
+  - { id: g_knob_wire, type: int,         initial_value: "-1" }  # DEBUG: knob push pin reading
+
+# ── Scanner on UART ──────────────────────────────────────────
+# One pin receives barcodes (scanner TXD), the other sends setup commands
+# (scanner RXD, through a 1 kOhm resistor so the pin can't feed the scanner while the rocker is off).
+uart:
+  id: scanner_uart
+  # Scanner TXD (black, pin 2) -> GPIO6, scanner RXD (yellow, pin 3) -> 1 kOhm -> GPIO5.
+  # (Not 43/44: on this board those are wired to the "UART" port's USB chip.)
+  rx_pin: GPIO6
+  tx_pin: GPIO5
+  baud_rate: ${scanner_baud}
+  debug:
+    direction: RX
+    dummy_receiver: true
+    after:
+      delimiter: "\r"
+      timeout: 100ms
+    sequence:
+      - lambda: |-
+          // DEBUG: show everything the scanner sends, setup or not
+          if (id(g_cfg_wait) == 0) {
+            char hx[64];
+            format_hex_pretty_to(hx, sizeof(hx), bytes.data(), std::min<size_t>(bytes.size(), 20), ' ');
+            ESP_LOGI("scanrx", "Scanner sent %u bytes: %s", (unsigned) bytes.size(), hx);
+          }
+          // While setting up the scanner, show everything it sends
+          if (id(g_cfg_wait) != 0) {
+            char hex[64];
+            format_hex_pretty_to(hex, sizeof(hex), bytes.data(), std::min<size_t>(bytes.size(), 20), ' ');
+            ESP_LOGI("scanner", "Received %u bytes: %s", (unsigned) bytes.size(), hex);
+          }
+          // Replies to setup commands start 02 00 - handle them, never treat them as barcodes
+          if (bytes.size() >= 2 && bytes[0] == 0x02 && bytes[1] == 0x00) {
+            if (id(g_cfg_wait) == 0x100) {
+              id(g_cfg_baud) = id(g_cfg_probe);
+              id(g_cfg_inv_ok) = id(g_cfg_inv);
+              id(g_cfg_mode) = bytes.size() >= 5 ? bytes[4] : -1;
+              id(g_cfg_wait) = 0;
+              ESP_LOGI("scanner", "Scanner answered at %u baud%s (mode setting 0x%02X)",
+                       (unsigned) id(g_cfg_baud), id(g_cfg_inv) ? ", inverted signals" : "",
+                       bytes.size() >= 5 ? bytes[4] : 0);
+            } else if (id(g_cfg_wait) == 0x0D && bytes.size() >= 5 && bytes[2] == 0x00 && bytes[3] == 0x01) {
+              const uint8_t v = bytes[4];
+              const uint8_t nv = v & ~0x03;          // bits 1-0 = 00: output over serial
+              ESP_LOGI("scanner", "Output setting 0x%02X -> 0x%02X (serial)", v, nv);
+              id(g_cfg_wait) = 0;
+              uint8_t f[9] = {0x7E, 0x00, 0x08, 0x01, 0x00, 0x0D, nv, 0, 0};
+              uint16_t c = 0;                        // CRC-CCITT over type..data, as in the GM861 manual
+              for (int i = 2; i < 7; i++) {
+                c ^= (uint16_t) f[i] << 8;
+                for (int k = 0; k < 8; k++) c = (c & 0x8000) ? (uint16_t) ((c << 1) ^ 0x1021) : (uint16_t) (c << 1);
+              }
+              f[7] = c >> 8; f[8] = c & 0xFF;
+              id(scanner_uart).write_array(f, sizeof(f));
+            }
+            return;
+          }
+          if (id(g_cfg_wait) != 0) return;            // setup in progress: don't treat noise as a barcode
+          // The scanner sends a byte or two of junk as the rocker powers it up or down: ignore
+          // anything in the 2 s after the rocker moves, and anything too short to be a barcode.
+          // Rocker off: the scanner is unpowered and its wire picks up noise. Ignore it all.
+          if (gpio_get_level(GPIO_NUM_4) == 0) return;
+          if (millis() - id(g_rocker_ms) < 2000) {
+            ESP_LOGD("scanner", "Ignored %u bytes right after the rocker moved", (unsigned) bytes.size());
+            return;
+          }
+          std::string code;
+          for (auto b : bytes) if (b > 0x20 && b < 0x7F) code += (char) b;   // printable, no spaces
+          if (code.size() < 4) {
+            if (!code.empty()) ESP_LOGD("scanner", "Ignored '%s' (too short for a barcode)", code.c_str());
+            return;
+          }
+          uint32_t now = millis();
+          // Continuous mode reads a barcode over and over while it stays in view: ignore repeats
+          // until it has been out of view for dedupe_ms (each repeat restarts the wait).
+          // Also ignored while that barcode is still being looked up (the lookup can stall the
+          // board for up to 5 s, and the reads queued meanwhile must not start it again).
+          if (code == id(g_code) && (id(g_state) == 1 || (now - id(g_last_time)) < ${dedupe_ms})) { id(g_last_time) = now; return; }
+          id(g_last_time) = now;
+          id(last_barcode).publish_state(code);
+          id(wake).execute();
+
+          int st = id(g_state);
+          if (st == 4) { id(g_state) = 0; st = 0; }   // a scan while searching by name: take the scan
+          if (st == 0) {
+            id(begin_scan).execute(code);
+          } else if (st == 2 && !id(g_touched)) {
+            id(g_pending) = code;          // save the staged item first, then this one
+            id(commit).execute();
+          } else if (st == 2) {
+            id(g_status) = "Press # or D first";
+            id(buzzer).play("err:d=8,o=5,b=180:c,p,c");
+          } else {
+            id(g_pending) = code;          // busy talking to Grocy
+          }
+
+# ── Keypad (on the PCF8574) ──────────────────────────────────
+i2c:
+  sda: GPIO18
+  scl: GPIO17
+  frequency: 100kHz          # slower is far more forgiving of long Dupont wires and weak pull-ups
+
+# Screen bus (write only: no MISO; the screen's CS is on GPIO14)
+spi:
+  clk_pin: GPIO11
+  mosi_pin: GPIO12
+
+# Touch panel (FT6336, 0x38) on the same I2C bus as the keypad board.
+touchscreen:
+  - platform: ft63x6
+    id: touch
+    display: screen
+    on_touch:
+      - lambda: |-
+          ESP_LOGI("touch", "Touch at x=%d y=%d (raw %d,%d)", touch.x, touch.y, touch.x_raw, touch.y_raw);
+          const bool was_on = id(g_disp_on);
+          id(wake).execute();
+          if (was_on) id(touch_at).execute((int) touch.x, (int) touch.y);   // the first tap only wakes the screen
+
+pcf8574:
+  - id: kp_io
+    address: 0x20
+
+matrix_keypad:
+  id: keypad
+  # Pin order matches how my keypad cable landed on the PCF8574. If keys come out
+  # wrong, reorder the pins below rather than rewiring.
+  rows:                                         # 1 2 3 A / 4 5 6 B / 7 8 9 C / * 0 # D
+    - pin: { pcf8574: kp_io, number: 3 }        # pad 6
+    - pin: { pcf8574: kp_io, number: 2 }        # pad 7
+    - pin: { pcf8574: kp_io, number: 1 }        # pad 8
+    - pin: { pcf8574: kp_io, number: 0 }        # pad 9
+  columns:                                      # 1 4 7 * / 2 5 8 0 / 3 6 9 # / A B C D
+    - pin: { pcf8574: kp_io, number: 7 }
+    - pin: { pcf8574: kp_io, number: 5 }
+    - pin: { pcf8574: kp_io, number: 6 }
+    - pin: { pcf8574: kp_io, number: 4 }
+  keys: "123A456B789C*0#D"
+  debounce_time: 20
+  on_key:
+    - lambda: 'ESP_LOGI("keypad", "Key %c", (char) x);'
+    - script.execute:
+        id: handle_key
+        key: !lambda "return (int) x;"
+
+# ── Encoder knob ─────────────────────────────────────────────
+sensor:
+  - platform: internal_temperature   # DEBUG: ESP chip temperature for the status report
+    id: dbg_temp
+    name: "ESP temperature"
+    update_interval: 10s
+  - platform: wifi_signal        # DEBUG: signal strength for the status report
+    id: dbg_rssi
+    name: "Wi-Fi signal"
+    update_interval: 10s
+  - platform: rotary_encoder
+    id: knob
+    internal: true
+    pin_a: { number: GPIO16, mode: { input: true, pullup: true } }
+    pin_b: { number: GPIO15, mode: { input: true, pullup: true } }
+    resolution: 2        # this KY-040 gives half a cycle per click
+    on_clockwise:
+      - script.execute: { id: turn, dir: 1 }
+    on_anticlockwise:
+      - script.execute: { id: turn, dir: -1 }
+
+# ── Encoder push + scanner power sense ───────────────────────
+binary_sensor:
+  - platform: gpio
+    id: knob_button
+    internal: true
+    # On my KY-040 a press pulls SW up to 3V3, hence pull-down and not inverted.
+    # On a normally wired KY-040 (press = GND) use pullup: true and inverted: true.
+    pin: { number: GPIO7, mode: { input: true, pulldown: true } }
+    filters: [ delayed_on_off: 20ms ]
+    on_press:
+      - lambda: |-
+          ESP_LOGI("knob", "Pushed");
+          if (id(knob_clicks).state && !id(buzzer).is_playing()) id(buzzer).play("tick:d=32,o=6,b=250:c");
+    on_click:
+      - min_length: 20ms
+        max_length: 600ms
+        then:
+          - script.execute: { id: handle_key, key: 35 }   # '#'
+      - min_length: 800ms
+        max_length: 6s
+        then:
+          - script.execute: knob_cancel
+      - min_length: 2s                 # hold 2-6 s with nothing on screen: next scanner mode
+        max_length: 6s
+        then:
+          - lambda: |-
+              if (id(g_state) != 0) return;            // an item is staged: that hold was a cancel
+              auto call = id(scanner_mode_sel).make_call();
+              call.select_next(true);
+              call.perform();
+      - min_length: 7s                 # hold ~8 s: configure the scanner (same as the "Scanner setup" button)
+        max_length: 30s
+        then:
+          - rtttl.play: { id: buzzer, rtttl: "cfg:d=16,o=6,b=200:c,e,g" }
+          - script.execute: scanner_setup
+
+  - platform: gpio
+    id: scanner_power
+    name: "Scanner power"
+    icon: mdi:barcode-scan
+    pin: { number: GPIO4, mode: { input: true, pulldown: true }, allow_other_uses: true }
+    filters: [ delayed_on_off: 50ms ]
+    on_state:
+      - lambda: 'id(g_rocker_ms) = millis();'
+      - script.execute: wake
+    on_press:
+      - script.stop: power_off
+      - light.turn_on: { id: mode_leds, effect: "Mode" }
+      - script.execute: wake
+      - script.execute: scanner_auto_setup
+    on_release: { then: [ script.execute: power_off ] }
+
+# Rocker off = whole unit off: the scanner loses power through the rocker, and the ESP turns the
+# screen and LEDs off and goes into deep sleep (Wi-Fi off). Rocker on wakes it (a fresh start).
+# To flash over the air or read logs, switch the rocker on. Serial flashing over COM works either way.
+deep_sleep:
+  id: sleeper
+  wakeup_pin:
+    number: GPIO4
+    allow_other_uses: true
+    mode: { input: true, pulldown: true }
+
+# ── Entities in Home Assistant ───────────────────────────────
+text_sensor:
+  - platform: wifi_info          # DEBUG: IP address for the status report
+    ip_address: { id: dbg_ip, name: "IP address" }
+  - { platform: template, id: mode_text,    name: "Mode",         icon: mdi:swap-horizontal }
+  - { platform: template, id: last_barcode, name: "Last barcode", icon: mdi:barcode }
+  - { platform: template, id: last_product, name: "Last product", icon: mdi:food-apple }
+  - { platform: template, id: last_result,  name: "Last result",  icon: mdi:message-text-outline }
+
+# ── Buzzer ───────────────────────────────────────────────────
+output:
+  - platform: ledc
+    id: buzzer_out
+    pin:
+      number: GPIO8
+      drive_strength: 10mA   # weaker pin driver, protects the pin if the buzzer is fitted without a resistor
+
+  - platform: ledc
+    id: backlight_out
+    pin: GPIO10
+    channel: 2             # its own timer: the buzzer retunes the timer of channels 0 and 1
+    frequency: 1000Hz
+
+rtttl:
+  id: buzzer
+  output: buzzer_out
+
+switch:
+  - platform: template
+    id: knob_clicks
+    name: "Knob click sound"
+    icon: mdi:volume-vibrate
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+select:
+  # How the scanner reads, and its lamp. Remembered after a restart. Change it on the web page
+  # (or Home Assistant), or on the unit: hold the knob 2-6 s with nothing on screen to step through.
+  - platform: template
+    id: scanner_mode_sel
+    name: "Scanner mode"
+    icon: mdi:barcode-scan
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    options:
+      - "Detection, lamp while reading"
+      - "Detection, lamp always on"
+      - "Continuous, lamp while reading"
+      - "Continuous, lamp always on"
+    initial_option: "Detection, lamp while reading"
+    on_value:
+      - lambda: |-
+          // GM861 zone 0x0000 for each option: D7 / EB induction, D6 / EA continuous
+          static const uint8_t MB[] = {0xD7, 0xEB, 0xD6, 0xEA};
+          id(scanner_mode_byte) = MB[i < 4 ? i : 0];
+          if (!id(g_ready)) return;                 // restored at start-up: the auto setup applies it
+          ESP_LOGI("scanner", "Scanner mode chosen: %s", x.c_str());
+          if (id(g_state) == 0) { id(g_name) = "Scanner: " + x; id(g_status) = ""; }
+          id(wake).execute();
+      - if:
+          condition: { lambda: 'return id(g_ready) && gpio_get_level(GPIO_NUM_4) == 1;' }
+          then: [ script.execute: scanner_setup ]
+
+button:
+  - platform: template
+    name: "Scanner setup"
+    icon: mdi:barcode-scan
+    entity_category: config
+    on_press:
+      - script.execute: scanner_setup
+
+  - platform: template
+    name: "Test beep"
+    icon: mdi:volume-high
+    entity_category: diagnostic
+    on_press:
+      - rtttl.play:
+          id: buzzer
+          rtttl: "ok:d=16,o=6,b=200:c,g"
+
+# ── Mode lights (behind the knob marks) ──────────────────────
+light:
+  - platform: monochromatic
+    id: backlight
+    name: "Screen backlight"
+    output: backlight_out
+    restore_mode: ALWAYS_ON
+    default_transition_length: 300ms
+
+  - platform: esp32_rmt_led_strip
+    id: mode_leds
+    name: "Mode lights"
+    pin: GPIO9
+    num_leds: 3
+    chipset: WS2812
+    channel_colors: GRB
+    gamma_correct: 1.0          # full brightness for the colours below
+    default_transition_length: 0s
+    restore_mode: ALWAYS_ON
+    effects:
+      - addressable_lambda:
+          name: "Mode"
+          update_interval: 40ms
+          lambda: |-
+            // each mark has its own colour: - green, X orange, + blue
+            static const Color COL[3] = {Color(0, 255, 0), Color(255, 13, 0), Color(0, 110, 255)};
+            const int st = id(g_state);
+            const int m = (st == 2 || st == 3) ? id(g_scan_mode) : id(g_mode);
+            const uint32_t now = millis();
+            const bool flash = (int32_t) (id(g_flash_until) - now) > 0;
+            const bool blink = (now / 150) % 2;
+            for (int i = 0; i < it.size() && i < 3; i++) {
+              Color c;
+              if (flash) {
+                c = blink ? (id(g_flash_ok) ? Color(0, 255, 0) : Color(255, 0, 0)) : Color::BLACK;
+              } else if (i == m) {
+                c = COL[i];                                                         // selected: full brightness
+                if (st == 2 && !id(g_touched) && !blink) c = COL[i] * (uint8_t) 90;  // waiting to save: pulses
+              } else {
+                c = Color::BLACK;                                                   // the other two: off
+              }
+              if (!id(g_disp_on) && !flash) c = c * (uint8_t) 128;                  // screen asleep: half brightness
+              it[i] = c;
+            }
+
+# ── Display: 3.5" ST7796, 480 × 320 landscape ────────────────
+font:
+  - file: "gfonts://Roboto@700"
+    id: f_hdr
+    size: 34
+  - file: "gfonts://Roboto"
+    id: f_name
+    size: 30
+    glyphsets: [GF_Latin_Core]
+    ignore_missing_glyphs: true   # Roboto lacks a few combining accents; not needed
+  - file: "gfonts://Roboto"
+    id: f_info
+    size: 24
+    glyphsets: [GF_Latin_Core]
+    ignore_missing_glyphs: true
+  - file: "gfonts://Roboto"
+    id: f_small
+    size: 18
+    glyphsets: [GF_Latin_Core]
+    ignore_missing_glyphs: true
+
+display:
+  - platform: mipi_spi
+    id: screen
+    model: ST7796
+    cs_pin: GPIO14           # LCD_CS
+    dc_pin: GPIO13           # LCD_RS
+    data_rate: 20MHz         # lower to 10MHz if the picture glitches
+    spi_mode: MODE0
+    invert_colors: true      # IPS panel. If colours look like a photo negative, set false
+    rotation: ${screen_rotation}
+    # With the PSRAM the whole frame is drawn in memory, then sent in one go.
+    # Redrawn only when something changes (the scripts call update()).
+    update_interval: never
+    lambda: |-
+      static const char *const MODES[] = {"CONSUME", "SPOILED", "PURCHASE"};
+      static const Color BAR[3] = {Color(0, 140, 60), Color(215, 105, 0), Color(0, 95, 210)};
+      const Color C_WHITE(255, 255, 255), C_GREY(150, 150, 150), C_YELLOW(255, 210, 60), C_DARK(45, 45, 45);
+      const int W = it.get_width(), H = it.get_height();
+      const int M = 12;                               // side margin
+      const int st = id(g_state);
+      const int mode = (st == 2 || st == 3) ? id(g_scan_mode) : id(g_mode);
+
+      // header bar, coloured like the mode light
+      if (!id(scanner_power).state && st == 0) {
+        it.filled_rectangle(0, 0, W, 56, C_DARK);
+        it.print(W / 2, 28, id(f_hdr), C_GREY, TextAlign::CENTER, "SCANNER OFF");
+      } else {
+        it.filled_rectangle(0, 0, W, 56, BAR[mode]);
+        it.print(W / 2, 28, id(f_hdr), C_WHITE, TextAlign::CENTER, MODES[mode]);
+      }
+
+      auto width_of = [&](const std::string &s, font::Font *f) -> int {
+        int x1, y1, w, h;
+        it.get_text_bounds(0, 0, s.c_str(), f, TextAlign::TOP_LEFT, &x1, &y1, &w, &h);
+        return w;
+      };
+      auto fit = [&](std::string s, font::Font *f) -> std::string {
+        while (!s.empty() && width_of(s, f) > W - 2 * M) grocy::pop_utf8(s);
+        return s;
+      };
+      // word-wrap to at most two lines
+      auto wrap2 = [&](const std::string &text, font::Font *f) -> std::vector<std::string> {
+        std::vector<std::string> lines;
+        std::string cur;
+        size_t i = 0;
+        while (i < text.size() && lines.size() < 2) {
+          size_t sp = text.find(' ', i);
+          if (sp == std::string::npos) sp = text.size();
+          std::string word = text.substr(i, sp - i);
+          std::string trial = cur.empty() ? word : cur + " " + word;
+          if (cur.empty() || width_of(trial, f) <= W - 2 * M) { cur = trial; i = sp + 1; }
+          else { lines.push_back(cur); cur.clear(); }
+        }
+        if (!cur.empty() && lines.size() < 2) lines.push_back(cur);
+        return lines;
+      };
+      auto legend = [&](const char *text) {
+        it.filled_rectangle(0, H - 44, W, 44, C_DARK);
+        it.print(W / 2, H - 22, id(f_small), C_WHITE, TextAlign::CENTER, text);
+      };
+
+      if (st == 4) {
+        // ── find by name: search line, 3 results, touch keyboard ──
+        it.fill(Color::BLACK);
+        it.filled_rectangle(0, 0, W, 44, BAR[id(g_mode)]);
+        it.print(W - M, 22, id(f_small), C_WHITE, TextAlign::CENTER_RIGHT, MODES[id(g_mode)]);
+        const std::string q = id(g_query).empty() ? std::string("Find: _") : id(g_query) + "_";
+        it.print(M, 22, id(f_info), C_WHITE, TextAlign::CENTER_LEFT, q.c_str());
+        const auto &hits = id(g_hit_names);
+        for (size_t n = 0; n < hits.size() && n < 3; n++) {
+          const int y0 = 44 + (int) n * 44;
+          if (n > 0) it.horizontal_line(M, y0, W - 2 * M, C_DARK);
+          std::string row = std::string(1, (char) ('A' + n)) + "  " + hits[n];   // A B C = the keys that pick it
+          it.print(M, y0 + 22, id(f_info), C_WHITE, TextAlign::CENTER_LEFT, fit(row, id(f_info)).c_str());
+        }
+        if (!id(g_search_msg).empty())
+          it.print(W / 2, hits.empty() ? 110 : 168, hits.empty() ? id(f_info) : id(f_small), C_GREY,
+                   hits.empty() ? TextAlign::CENTER : TextAlign::BOTTOM_CENTER, id(g_search_msg).c_str());
+        // map of the keypad (laid out like the real keys; tapping a box works too)
+        static const char *const KMAP[16] = {
+            "1",       "2 abc", "3 def",  "A pick 1",
+            "4 ghi",   "5 jkl", "6 mno",  "B pick 2",
+            "7 pqrs",  "8 tuv", "9 wxyz", "C pick 3",
+            "*",       "0 space", "# OK", "D del"};
+        for (int r = 0; r < 4; r++) {
+          for (int c = 0; c < 4; c++) {
+            const int x0 = c * 120, y0 = 176 + r * 36;
+            it.filled_rectangle(x0 + 2, y0 + 2, 116, 32, C_DARK);
+            it.print(x0 + 60, y0 + 18, id(f_small), c == 3 || (r == 3 && c == 2) ? C_YELLOW : C_WHITE,
+                     TextAlign::CENTER, KMAP[r * 4 + c]);
+          }
+        }
+        return;
+      }
+
+      const std::vector<std::string> name = wrap2(id(g_name), id(f_name));
+      for (size_t n = 0; n < name.size(); n++)
+        it.print(M, 68 + (int) n * 38, id(f_name), C_WHITE, fit(name[n], id(f_name)).c_str());
+
+      if (st == 2 || st == 3) {
+        // ── staged item ──
+        std::string info = "x" + grocy::num(id(g_qty));
+        if (mode == 2) {
+          info += "    " + (id(g_price) < 0 ? std::string("${currency} -") : "${currency}" + grocy::money(id(g_price)));
+          std::string bb;
+          if (!id(g_bbd).empty()) bb = grocy::short_date(id(g_bbd));
+          else if (id(g_def_bb) == -1) bb = "never";
+          else if (id(g_def_bb) > 0) bb = "+" + std::to_string(id(g_def_bb)) + "d";
+          else bb = "-";
+          info += "    BB " + bb;
+        }
+        it.print(M, 156, id(f_info), C_WHITE, fit(info, id(f_info)).c_str());
+        {
+          // stock now, and what it will be after this
+          const float now_s = id(g_stock);
+          const float after = now_s + (mode == 2 ? id(g_qty) : -id(g_qty));
+          const std::string &u = (now_s == 1.0f) ? id(g_unit) : id(g_unit_pl);
+          std::string sl = "In stock " + grocy::num(now_s) + (u.empty() ? std::string("") : " " + u);
+          if (after < 0) sl += "   - not enough";
+          else sl += "   ->  after this " + grocy::num(after);
+          it.print(M, 183, id(f_small), after < 0 ? C_YELLOW : C_GREY, fit(sl, id(f_small)).c_str());
+        }
+
+        std::string hint;
+        static const char *const FIELDS[] = {"", "Price ${currency}", "Date", "Qty"};
+        if (st == 3) {
+          hint = "Saving...";
+        } else if (!id(g_status).empty()) {
+          hint = id(g_status);                     // e.g. "Bad date"
+        } else if (id(g_field) != 0) {
+          std::string shown = id(g_field) == 2 ? grocy::pretty_entry_date(id(g_entry)) : id(g_entry);
+          hint = std::string(FIELDS[id(g_field)]) + ": " + shown + "_";
+          if (id(g_field) == 2 && id(g_entry).empty()) hint += "   (* = never)";
+        } else if (!id(g_touched) && ${auto_save_s} > 0) {
+          int left = ${auto_save_s} - (int) ((millis() - id(g_stage_t)) / 1000);
+          hint = "Saving in " + std::to_string(left < 0 ? 0 : left) + " s   (type a number = amount)";
+        } else {
+          hint = "# or push the knob to save";
+        }
+        it.print(M, 206, id(f_info), C_YELLOW, fit(hint, id(f_info)).c_str());
+        legend(mode == 2 ? "A ${currency}    B Date    C Qty    D Del    * .    # OK"
+                         : "C Qty    D Del / cancel    # OK");
+        return;
+      }
+
+      // ── idle / last result ──
+      it.print(M, 206, id(f_info), C_YELLOW, fit(id(g_status), id(f_info)).c_str());
+      legend("Knob: - use   X spoiled   + buy      Tap or A: find");
+
+interval:
+  # name search: run it once typing pauses
+  - interval: 100ms
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return id(g_state) == 4 && id(g_search_due) != 0 &&
+                     (int32_t) (millis() - id(g_search_due)) >= 0 && !id(name_search).is_running();
+          then:
+            - lambda: 'id(g_search_due) = 0;'
+            - script.execute: name_search
+
+  - interval: 150ms      # DEBUG raw keypad wire test: which PCF8574 pins connect while a key is held
+    then:
+      - lambda: |-
+          static uint32_t last = 0;
+          static uint8_t last_stuck = 0;
+          uint8_t in = 0xFF;
+          // 1. With every pin released (all high), any pin reading low is stuck low on its own
+          uint8_t idle = 0xFF;
+          id(kp_io).write(&idle, 1);
+          id(kp_io).read(&in, 1);
+          uint8_t stuck = (uint8_t) ~in;
+          if (stuck != last_stuck) {
+            last_stuck = stuck;
+            if (stuck) {
+              char b[48] = ""; for (int i = 0; i < 8; i++) if (stuck & (1 << i)) { char t[6]; snprintf(t, sizeof t, "P%d ", i); strncat(b, t, sizeof b - strlen(b) - 1); }
+              ESP_LOGW("keywire", "Stuck low with no key pressed: %s", b);
+            } else {
+              ESP_LOGI("keywire", "No pin stuck low");
+            }
+          }
+          // 2. Pull each pin low in turn and see which others follow: that pair is joined by the held key.
+          //    Also check the pin itself really went low: if not, that PCF8574 pin can't drive.
+          uint64_t pairs = 0;
+          uint8_t dead = 0;
+          for (int i = 0; i < 8; i++) {
+            uint8_t out = (uint8_t) ~(1 << i);
+            id(kp_io).write(&out, 1);
+            in = 0xFF;
+            id(kp_io).read(&in, 1);
+            if (in & (1 << i)) dead |= (uint8_t) (1 << i);
+            uint8_t low = (uint8_t) (~in) & (uint8_t) ~(1 << i) & (uint8_t) ~stuck;
+            for (int j = i + 1; j < 8; j++) if (low & (1 << j)) pairs |= 1ULL << (i * 8 + j);
+          }
+          id(kp_io).write(&idle, 1);
+          id(g_kp_dead) = dead;
+          static int dead_reported = -1;
+          if (dead != dead_reported) {
+            dead_reported = dead;
+            if (dead) {
+              char b[48] = ""; for (int i = 0; i < 8; i++) if (dead & (1 << i)) { char t[6]; snprintf(t, sizeof t, "P%d ", i); strncat(b, t, sizeof b - strlen(b) - 1); }
+              ESP_LOGW("keywire", "Pin self-test FAILED, can't pull low: %s(faulty PCF8574 pin, or shorted to 3.3 V)", b);
+            } else {
+              ESP_LOGI("keywire", "Pin self-test: all 8 pins (P0-P7) can pull low - the board's pins are fine");
+            }
+          }
+          static uint64_t last_pairs = 0;
+          if (pairs != last_pairs) {
+            last_pairs = pairs;
+            if (pairs == 0) {
+              ESP_LOGI("keywire", "Key released");
+            } else {
+              char b[96] = "";
+              for (int i = 0; i < 8; i++) for (int j = i + 1; j < 8; j++)
+                if (pairs & (1ULL << (i * 8 + j))) { char t[12]; snprintf(t, sizeof t, "P%d+P%d ", i, j); strncat(b, t, sizeof b - strlen(b) - 1); }
+              ESP_LOGI("keywire", "Key joins: %s", b);
+            }
+          }
+          (void) last;
+
+  - interval: 100ms      # DEBUG knob push wire test: read pin 7 with pull-up, then with pull-down
+    then:
+      - lambda: |-
+          // open (not pressed, or not connected): follows the pull -> up 1, down 0
+          // pressed to GND (as wired for the firmware): 0 / 0.  pressed to 3V3: 1 / 1
+          gpio_set_pull_mode(GPIO_NUM_7, GPIO_PULLUP_ONLY);
+          delayMicroseconds(80);
+          const int up = gpio_get_level(GPIO_NUM_7);
+          gpio_set_pull_mode(GPIO_NUM_7, GPIO_PULLDOWN_ONLY);   // back to the pull-down the button uses
+          delayMicroseconds(80);
+          const int down = gpio_get_level(GPIO_NUM_7);
+          const int st = (up && !down) ? 0 : (!up && !down) ? 1 : (up && down) ? 2 : 3;
+          static int last = -1;
+          static const char *const T[] = {"open (not pressed)", "connected to GND (a press, but to the other side)",
+                                           "connected to 3V3 (a press, as the firmware now expects)", "odd reading"};
+          if (st != last) { ESP_LOGI("knobwire", "Knob push pin 7: %s", T[st]); last = st; }
+          id(g_knob_wire) = st;
+          // Free pins 3 and 46 (nothing should be on them): in case the knob's SW wire landed there
+          static bool init = false;
+          if (!init) { gpio_set_direction(GPIO_NUM_3, GPIO_MODE_INPUT); gpio_set_pull_mode(GPIO_NUM_3, GPIO_PULLUP_ONLY);
+                       gpio_set_direction(GPIO_NUM_46, GPIO_MODE_INPUT); gpio_set_pull_mode(GPIO_NUM_46, GPIO_PULLUP_ONLY);
+                       init = true; return; }
+          static int l3 = -1, l46 = -1;
+          const int v3 = gpio_get_level(GPIO_NUM_3), v46 = gpio_get_level(GPIO_NUM_46);
+          if (v3 != l3)   { ESP_LOGI("knobwire", "Free pin 3: %s", v3 ? "high (nothing on it)" : "LOW - something connects it to GND"); l3 = v3; }
+          if (v46 != l46) { ESP_LOGI("knobwire", "Free pin 46: %s", v46 ? "high (nothing on it)" : "LOW - something connects it to GND"); l46 = v46; }
+
+  - interval: 10s        # DEBUG status report
+
+    then:
+      - lambda: |-
+          ESP_LOGI("diag", "======== DEBUG status, uptime %u s ========", (unsigned) (millis() / 1000));
+          ESP_LOGI("diag", "Wi-Fi: %s, IP %s, signal %.0f dBm",
+                   wifi::global_wifi_component->is_connected() ? "connected" : "NOT connected",
+                   id(dbg_ip).state.c_str(), id(dbg_rssi).state);
+          ESP_LOGI("diag", "I2C lines (1 = fine, 0 = held low): SDA pin 18 = %d, SCL pin 17 = %d",
+                   gpio_get_level(GPIO_NUM_18), gpio_get_level(GPIO_NUM_17));
+          ESP_LOGI("diag", "Keypad board (PCF8574, 0x20): %s", id(kp_io).is_failed() ? "FAILED" : "OK");
+          {
+            int d = id(g_kp_dead);
+            if (d < 0) ESP_LOGI("diag", "Keypad pin self-test: not run yet");
+            else if (d == 0) ESP_LOGI("diag", "Keypad pin self-test: P0-P7 all OK");
+            else {
+              char b[48] = ""; for (int i = 0; i < 8; i++) if (d & (1 << i)) { char t[6]; snprintf(t, sizeof t, "P%d ", i); strncat(b, t, sizeof b - strlen(b) - 1); }
+              ESP_LOGW("diag", "Keypad pin self-test: FAILED on %s(can't pull low)", b);
+            }
+          }
+          ESP_LOGI("diag", "Touch panel (FT6336, 0x38): %s", id(touch).is_failed() ? "FAILED" : "OK");
+          ESP_LOGI("diag", "Screen driver: %s", id(screen).is_failed() ? "FAILED" : "OK");
+          ESP_LOGI("diag", "Rocker (pin 4): %s", gpio_get_level(GPIO_NUM_4) ? "ON" : "OFF");
+          { static const char *const T[] = {"open", "to GND", "to 3V3", "odd"};
+            ESP_LOGI("diag", "Knob push pin 7 now: %s", id(g_knob_wire) >= 0 ? T[id(g_knob_wire)] : "not read yet"); }
+          ESP_LOGI("diag", "Scanner mode setting (read at setup): %s 0x%02X (target 0x%02X, %s)",
+                   id(g_cfg_mode) < 0 ? "not read yet," : "", id(g_cfg_mode) & 0xFF, id(scanner_mode_byte), id(scanner_mode_sel).state.c_str());
+          ESP_LOGI("diag", "Scanner TX line (pin 6): %s", gpio_get_level(GPIO_NUM_6) ? "high (scanner powered)" : "low (scanner off or not connected)");
+          ESP_LOGI("diag", "Backlight: %s", id(backlight).current_values.is_on() ? "on" : "off");
+          ESP_LOGI("diag", "ESP chip temperature: %.1f C (fine up to about 70 C)", id(dbg_temp).state);
+  # Redraw the screen at most every 60 ms, and only when something changed.
+  - interval: 60ms
+    then:
+      - lambda: |-
+          if (id(g_dirty) && id(g_ready) && !id(screen).is_failed()) {
+            id(g_dirty) = false;
+            id(screen).update();
+          }
+
+  - interval: 500ms
+    then:
+      - lambda: |-
+          // auto-save a staged item nobody touched
+          if (id(g_state) == 2 && !id(g_touched) && ${auto_save_s} > 0 &&
+              millis() - id(g_stage_t) > ${auto_save_s} * 1000UL) {
+            id(commit).execute();
+          }
+          // leave the name search after a minute without a touch or key
+          if (id(g_state) == 4 && millis() - id(g_last_act) > 60000UL) id(close_search).execute();
+          // screen sleep: backlight off, mode light dimmed (never while something is staged)
+          if (id(g_disp_on) && id(g_state) == 0 &&
+              millis() - id(g_last_act) > ${sleep_after_s} * 1000UL) {
+            id(backlight).turn_off().perform();
+            id(g_disp_on) = false;
+          }
+          // the "Saving in N s" countdown
+          else if (id(g_state) == 2 && !id(g_touched) && ${auto_save_s} > 0) {
+            id(g_dirty) = true;
+          }
+
+# ── Logic ────────────────────────────────────────────────────
+script:
+  # One-off scanner configuration over the TX pin (GPIO5): finds the scanner's baud rate,
+  # then sets the mode from the "Scanner mode" setting and serial output, and saves them
+  # in the scanner. Commands carry real CRCs (checked against the GM861 manual).
+  - id: power_off
+    mode: restart
+    then:
+      - delay: 2s                      # ignore a brief flick of the rocker
+      - if:
+          # read the pin itself, not a state that may be stale after a busy moment
+          condition: { lambda: 'return gpio_get_level(GPIO_NUM_4) == 0;' }
+          then:
+            - logger.log: { level: INFO, tag: grocy, format: "Rocker off: going to deep sleep" }
+            - light.turn_off: { id: mode_leds, transition_length: 0s }
+            - light.turn_off: { id: backlight, transition_length: 0s }
+            - lambda: 'id(g_disp_on) = false;'   # so the next wake turns the backlight back on
+            - delay: 200ms                 # let the LEDs latch black
+            # (no backlight-pin hold here: this build doesn't sleep, and the hold would keep the screen dark)
+            - logger.log: { level: WARN, tag: grocy, format: "DEBUG build: deep sleep skipped" }
+
+  # Runs the scanner setup by itself a few seconds after start-up and after the rocker goes on,
+  # so it doesn't depend on the knob. It only writes to the scanner when its settings differ.
+  - id: scanner_auto_setup
+    mode: restart
+    then:
+      - delay: 5s
+      - if:
+          condition: { lambda: 'return gpio_get_level(GPIO_NUM_4) == 1;' }
+          then: [ script.execute: scanner_setup ]
+
+  - id: scanner_setup
+    mode: single
+    then:
+      # 1. Is anything driving the scanner's TX wire? Pull the RX pin (GPIO6) down weakly:
+      #    a live scanner holds it high anyway, a dead or silent one lets it fall.
+      - lambda: 'gpio_set_pull_mode(GPIO_NUM_6, GPIO_PULLDOWN_ONLY);'
+      - delay: 50ms
+      - lambda: |-
+          const int level = gpio_get_level(GPIO_NUM_6);
+          gpio_set_pull_mode(GPIO_NUM_6, GPIO_PULLUP_ONLY);
+          if (level)
+            ESP_LOGI("scanner", "Check: the scanner is holding its TX wire (GPIO6) high - it is powered and its serial output is active");
+          else
+            ESP_LOGW("scanner", "Check: nothing is driving GPIO6 - the scanner's serial output is off, or it is not running");
+      # 2. Ask it for its settings at six speeds, normal then inverted signals.
+      - lambda: |-
+          {  // mode to write = the "Scanner mode" setting (read here, in case it was restored without an event)
+            static const uint8_t MB[] = {0xD7, 0xEB, 0xD6, 0xEA};
+            const auto ix = id(scanner_mode_sel).active_index();
+            id(scanner_mode_byte) = MB[(ix.has_value() && *ix < 4) ? *ix : 0];
+          }
+          id(g_cfg_baud) = 0;
+          id(g_cfg_try) = 0;
+          id(g_cfg_probe) = ${scanner_baud};   // the UART is already at this speed: first tries need no re-setup
+          id(g_cfg_inv) = false;
+          ESP_LOGI("scanner", "Setup: looking for the scanner");
+      - repeat:
+          count: 16
+          then:
+            - lambda: |-
+                // 9600 (the normal speed) is tried 3 times first, without touching the UART settings,
+                // in case the scanner is busy for a moment; then the other speeds, then inverted.
+                static const uint32_t B[] = {9600, 9600, 9600, 115200, 57600, 38400, 19200, 4800};
+                if (id(g_cfg_baud) != 0) return;
+                const int t = id(g_cfg_try)++;
+                const uint32_t b = B[t % 8];
+                const bool inv = t >= 8;
+                if (b != id(g_cfg_probe) || inv != id(g_cfg_inv)) {
+                  id(g_cfg_inv) = inv;
+                  id(g_cfg_probe) = b;
+                  id(scanner_uart).set_baud_rate(b);
+                  id(scanner_uart).load_settings(false);
+                  if (inv)
+                    uart_set_line_inverse((uart_port_t) id(scanner_uart).get_hw_serial_number(),
+                                          UART_SIGNAL_TXD_INV | UART_SIGNAL_RXD_INV);
+                }
+                ESP_LOGI("scanner", "Trying %u baud%s (try %d)", (unsigned) b, inv ? ", inverted" : "", t + 1);
+                id(g_cfg_wait) = 0x100;
+                const uint8_t f[] = {0x7E, 0x00, 0x07, 0x01, 0x00, 0x00, 0x01, 0x01, 0x41};   // read mode setting
+                id(scanner_uart).write_array(f, sizeof(f));
+            - delay: 500ms
+      - if:
+          condition:
+            lambda: 'return id(g_cfg_baud) == 0;'
+          then:
+            - lambda: |-
+                id(g_cfg_wait) = 0;
+                id(scanner_uart).set_baud_rate(${scanner_baud});
+                id(scanner_uart).load_settings(false);   // also clears the inversion
+                ESP_LOGW("scanner", "No reply at any speed, normal or inverted.");
+          else:
+            - if:
+                # Already set up: write nothing, so the scanner's flash isn't rewritten at every start
+                condition:
+                  lambda: 'return id(g_cfg_mode) == id(scanner_mode_byte);'
+                then:
+                  - lambda: 'ESP_LOGI("scanner", "Scanner already set up (mode 0x%02X), nothing to change", id(scanner_mode_byte));'
+                else:
+                  - lambda: |-
+                      ESP_LOGI("scanner", "Setup: mode 0x%02X (was 0x%02X)", id(scanner_mode_byte), id(g_cfg_mode) & 0xFF);
+                      // zone 0x0000 (GM861 manual V1.2.4): bit 7 LED on success, bit 6 beep on,
+                      // bits 5-4 and 3-2 light (01 only while reading, 10 always on), bits 1-0 mode
+                      // (10 continuous, 11 induction). Chosen with the "Scanner mode" setting.
+                      uint8_t f[9] = {0x7E, 0x00, 0x08, 0x01, 0x00, 0x00, (uint8_t) id(scanner_mode_byte), 0, 0};
+                      uint16_t c = 0;                        // CRC-CCITT over type..data (gives DF 22 for 0xD6, as printed)
+                      for (int i = 2; i < 7; i++) {
+                        c ^= (uint16_t) f[i] << 8;
+                        for (int k = 0; k < 8; k++) c = (c & 0x8000) ? (uint16_t) ((c << 1) ^ 0x1021) : (uint16_t) (c << 1);
+                      }
+                      f[7] = c >> 8; f[8] = c & 0xFF;
+                      id(scanner_uart).write_array(f, sizeof(f));
+                  - delay: 400ms
+                  - lambda: |-
+                      ESP_LOGI("scanner", "Setup: reading output setting");
+                      id(g_cfg_wait) = 0x0D;
+                      const uint8_t f[] = {0x7E, 0x00, 0x07, 0x01, 0x00, 0x0D, 0x01, 0x77, 0x1D};
+                      id(scanner_uart).write_array(f, sizeof(f));
+                  - delay: 600ms
+                  - lambda: |-
+                      if (id(g_cfg_wait) != 0) { id(g_cfg_wait) = 0; ESP_LOGW("scanner", "No reply to the output read"); }
+                      ESP_LOGI("scanner", "Setup: saving to scanner flash");
+                      const uint8_t f[] = {0x7E, 0x00, 0x09, 0x01, 0x00, 0x00, 0x00, 0xDE, 0xC8};
+                      id(scanner_uart).write_array(f, sizeof(f));
+                  - delay: 400ms
+                  - lambda: |-
+                      if (id(g_cfg_baud) != ${scanner_baud})
+                        ESP_LOGW("scanner", "The scanner runs at %u baud: set scanner_baud: \"%u\" in substitutions so it stays that way after a restart",
+                                 (unsigned) id(g_cfg_baud), (unsigned) id(g_cfg_baud));
+                      if (id(g_cfg_inv_ok))
+                        ESP_LOGW("scanner", "The scanner uses inverted signals: add 'inverted: true' to both rx_pin and tx_pin");
+                      ESP_LOGI("scanner", "Setup finished - power-cycle and wave a barcode in front of the scanner");
+
+  - id: wake
+    then:
+      - lambda: |-
+          if (!id(g_ready)) return;
+          id(g_last_act) = millis();
+          if (!id(g_disp_on)) { id(backlight).turn_on().perform(); id(g_disp_on) = true; }
+          id(g_dirty) = true;
+
+  - id: set_mode
+    parameters:
+      m: int
+    then:
+      - lambda: |-
+          static const char *const NAMES[] = {"Consume", "Consume (spoiled)", "Purchase"};
+          const int mm = m < 0 ? 0 : (m > 2 ? 2 : m);
+          if (mm != id(g_mode) || !id(mode_text).has_state()) {
+            id(g_mode) = mm;
+            id(mode_text).publish_state(NAMES[mm]);
+          }
+          if (id(g_state) == 2) {                   // re-target a staged item
+            id(g_scan_mode) = mm;
+            id(g_touched) = true;
+            if (mm != 2 && (id(g_field) == 1 || id(g_field) == 2)) { id(g_field) = 0; id(g_entry).clear(); }
+          }
+          id(wake).execute();
+
+  # one encoder click: adjust the open field, otherwise change the mode
+  - id: turn
+    mode: queued
+    max_runs: 10
+    parameters:
+      dir: int
+    then:
+      - lambda: |-
+          id(g_enc_acc) += dir;
+          if (abs(id(g_enc_acc)) < ${enc_steps_per_click}) return;
+          const int d = id(g_enc_acc) > 0 ? 1 : -1;
+          id(g_enc_acc) = 0;
+          ESP_LOGI("knob", "Turned %s", d > 0 ? "clockwise" : "anticlockwise");
+          if (id(knob_clicks).state && !id(buzzer).is_playing()) {   // skip if the last click is still sounding
+            const bool at_end = !(id(g_state) == 2 && id(g_field) != 0) &&
+                                ((d < 0 && id(g_mode) == 0) || (d > 0 && id(g_mode) == 2));
+            id(buzzer).play(at_end ? "end:d=32,o=5,b=250:c" : "tick:d=32,o=7,b=250:c");
+          }
+          id(wake).execute();
+
+          if (id(g_state) == 2 && id(g_field) != 0) {
+            id(g_touched) = true;
+            id(g_status).clear();
+            std::string &ent = id(g_entry);
+            const int f = id(g_field);
+            if (f == 3) {                                   // quantity ±1, min 1
+              float q = ent.empty() ? id(g_qty) : atof(ent.c_str());
+              q = floorf(q) + d;
+              if (q < 1) q = 1;
+              ent = grocy::num(q);
+            } else if (f == 1) {                            // price ±0.10, min 0
+              float p = ent.empty() ? (id(g_price) < 0 ? 0 : id(g_price)) : atof(ent.c_str());
+              p = roundf((p + d * 0.10f) * 100) / 100.0f;
+              if (p < 0) p = 0;
+              ent = grocy::money(p);
+            } else if (f == 2) {                            // date ±1 day
+              auto now = id(sntp_clock).now();
+              if (!now.is_valid()) { id(g_status) = "Clock not set yet"; id(g_dirty) = true; return; }
+              int y, mo, dd;
+              if (!grocy::parse_ddmmyyyy(ent, y, mo, dd) && !grocy::parse_iso(id(g_bbd), y, mo, dd)) {
+                const int start = id(g_def_bb) > 0 ? id(g_def_bb) : 0;
+                grocy::parse_iso(grocy::add_days(now.year, now.month, now.day_of_month, start), y, mo, dd);
+              }
+              ent = grocy::iso_to_ddmmyyyy(grocy::add_days(y, mo, dd, d));
+            }
+            id(g_dirty) = true;
+            return;
+          }
+          id(set_mode).execute(id(g_mode) + d);        // clamped: - … X … +
+
+  - id: knob_cancel
+    then:
+      - lambda: |-
+          if (id(g_state) == 4) { id(close_search).execute(); return; }
+          if (id(g_state) != 2) return;
+          id(g_field) = 0;
+          id(g_entry).clear();
+          id(handle_key).execute((int) 'D');           // D with no field open = cancel
+
+  # start handling a barcode
+  - id: begin_scan
+    mode: queued
+    parameters:
+      code: string
+    then:
+      - lambda: |-
+          id(g_code) = code;
+          id(g_pid) = 0;
+          id(g_scan_mode) = id(g_mode);
+          id(g_state) = 1;
+          id(g_name) = "Looking up...";
+          id(g_status) = code;
+          ESP_LOGI("scanner", "Scanned %s (mode %d)", code.c_str(), id(g_mode));
+          id(wake).execute();
+          id(lookup).execute();
+
+  # run the next queued barcode, if any
+  - id: next_pending
+    then:
+      - lambda: |-
+          if (id(g_state) == 0 && !id(g_pending).empty()) {
+            std::string c = id(g_pending);
+            id(g_pending).clear();
+            id(begin_scan).execute(c);
+          }
+
+  # 1) look the barcode up: product name, stock, unit, default best-before
+  - id: lookup
+    mode: queued
+    max_runs: 5
+    then:
+      - http_request.get:
+          url: !lambda |-
+            if (id(g_pid) > 0) return std::string("${grocy_url}/api/stock/products/") + std::to_string(id(g_pid));
+            return std::string("${grocy_url}/api/stock/products/by-barcode/") + grocy::url_encode(id(g_code));
+          request_headers:
+            GROCY-API-KEY: !secret grocy_reader__grocy_api_key
+            Accept: application/json
+          capture_response: true
+          max_response_buffer_size: 16384
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code == 200) {
+                    std::string name = id(g_code), unit, unit_pl;
+                    float stock = 0;
+                    int def_bb = 0;
+                    json::parse_json(body, [&](JsonObject root) -> bool {
+                      JsonVariant p = root["product"];
+                      if (p["name"].is<const char*>()) name = p["name"].as<std::string>();
+                      JsonVariant d = p["default_best_before_days"];
+                      if (d.is<const char*>()) def_bb = atoi(d.as<const char*>()); else def_bb = d.as<int>();
+                      JsonVariant s = root["stock_amount"];
+                      if (s.is<const char*>()) stock = atof(s.as<const char*>()); else stock = s.as<float>();
+                      JsonVariant q = root["quantity_unit_stock"];
+                      if (q["name"].is<const char*>()) unit = q["name"].as<std::string>();
+                      if (q["name_plural"].is<const char*>()) unit_pl = q["name_plural"].as<std::string>();
+                      return true;
+                    });
+                    id(g_name) = name;
+                    id(g_stock) = stock;
+                    id(g_def_bb) = def_bb;
+                    id(g_unit) = unit;
+                    id(g_unit_pl) = unit_pl.empty() ? unit : unit_pl;
+                    // stage it
+                    id(g_qty) = 1;
+                    id(g_price) = -1;
+                    id(g_bbd).clear();
+                    id(g_field) = 0;
+                    id(g_entry).clear();
+                    id(g_touched) = false;
+                    id(g_stage_t) = millis();
+                    id(g_status).clear();
+                    id(g_state) = 2; id(g_last_time) = millis();
+                    id(buzzer).play("st:d=32,o=6,b=200:c");
+                    id(wake).execute();
+                  } else {
+                    // Grocy answers 400 for a barcode it doesn't know; anything else is a real fault
+                    const int sc = response->status_code;
+                    if (sc == 400 || sc == 404) {
+                      id(g_name) = "Unknown barcode";
+                      id(g_status) = id(g_code);
+                    } else if (sc == 401 || sc == 403) {
+                      id(g_name) = "Grocy refused the API key";
+                      id(g_status) = "Check grocy_api_key (error " + std::to_string(sc) + ")";
+                    } else {
+                      id(g_name) = "Grocy error " + std::to_string(sc);
+                      id(g_status) = id(g_code);
+                    }
+                    id(g_state) = 0; id(g_last_time) = millis();
+                    id(last_product).publish_state("Unknown");
+                    id(last_result).publish_state(id(g_name) + " " + id(g_code));
+                    id(buzzer).play("err:d=8,o=5,b=180:c,p,c,p,c");
+                    id(g_flash_ok) = false;
+                    id(g_flash_until) = millis() + 1500;
+                    id(wake).execute();
+                    id(next_pending).execute();
+                  }
+          on_error:
+            then:
+              - script.execute: report_unreachable
+
+  # ── find a product by name (items with no readable barcode) ──
+  # Open: tap the screen or press A with nothing staged. Type with the keypad like an old
+  # phone (2 = abc, press again for b ...; 0 = space); the first 3 matching Grocy products
+  # show; A B C (or tap) picks one, # the first. D deletes a letter; D on an empty search,
+  # or a long knob press, closes it. The on-screen key map can be tapped as well.
+  - id: open_search
+    then:
+      - lambda: |-
+          if (!id(scanner_power).state) return;      // rocker off: the unit is about to sleep
+          id(g_state) = 4;
+          id(g_query).clear();
+          id(g_hit_ids).clear();
+          id(g_hit_names).clear();
+          id(g_search_msg) = "Type 2 or more letters";
+          id(g_search_due) = 0;
+          id(wake).execute();
+
+  - id: close_search
+    then:
+      - lambda: |-
+          if (id(g_state) != 4) return;
+          id(g_state) = 0;
+          id(g_search_due) = 0;
+          id(g_status).clear();
+          id(wake).execute();
+          id(next_pending).execute();
+
+  - id: touch_at
+    parameters:
+      x: int
+      y: int
+    then:
+      - lambda: |-
+          const int st = id(g_state);
+          if (st == 0) { id(open_search).execute(); return; }
+          if (st != 4 || y < 44) return;
+          if (y < 176) { id(pick_hit).execute((y - 44) / 44); return; }   // a result row
+          const int r = (y - 176) / 36, c = x / 120;                       // the keypad map: 4 x 4, same as the keys
+          if (r < 0 || r > 3 || c < 0 || c > 3) return;
+          static const char *const KEYS[4] = {"123A", "456B", "789C", "*0#D"};
+          id(handle_key).execute((int) KEYS[r][c]);
+
+  - id: search_key
+    parameters:
+      k: int
+    then:
+      - lambda: |-
+          if (id(g_state) != 4) return;
+          id(wake).execute();
+          if (k == 27) { id(close_search).execute(); return; }
+          std::string &q = id(g_query);
+          uint32_t wait = 500;
+          if (k >= 1002 && k <= 1009) {
+            // phone-style: 2 abc 3 def 4 ghi 5 jkl 6 mno 7 pqrs 8 tuv 9 wxyz; press again within 1 s for the next letter
+            static const char *const T9[10] = {"", "", "abc", "def", "ghi", "jkl", "mno", "pqrs", "tuv", "wxyz"};
+            const int d = k - 1000;
+            const int n = (int) strlen(T9[d]);
+            if (id(g_mt_key) == d && millis() - id(g_mt_t) < 1000 && !q.empty()) {
+              id(g_mt_idx) = (id(g_mt_idx) + 1) % n;
+              q.back() = T9[d][id(g_mt_idx)];
+            } else if (q.size() < 24) {
+              id(g_mt_idx) = 0;
+              q += T9[d][0];
+            }
+            id(g_mt_key) = d;
+            id(g_mt_t) = millis();
+            wait = 1100;                                 // let the letter settle before searching
+          } else {
+            id(g_mt_key) = -1;
+            if (k == 8) { if (!q.empty()) q.pop_back(); }
+            else if (k == 32) { if (!q.empty() && q.back() != ' ' && q.size() < 24) q += ' '; }
+            else if (q.size() < 24) q += (char) tolower(k);
+          }
+          std::string t = q;
+          while (!t.empty() && t.back() == ' ') t.pop_back();
+          if (t.size() >= 2) {
+            id(g_search_msg) = "Searching...";
+            id(g_search_due) = millis() + wait;         // wait for a pause in typing
+            if (id(g_search_due) == 0) id(g_search_due) = 1;
+          } else {
+            id(g_hit_ids).clear();
+            id(g_hit_names).clear();
+            id(g_search_msg) = "Type 2 or more letters";
+            id(g_search_due) = 0;
+          }
+          id(g_dirty) = true;
+
+  - id: name_search
+    mode: single
+    then:
+      - lambda: |-
+          std::string t = id(g_query);
+          while (!t.empty() && t.back() == ' ') t.pop_back();
+          id(g_search_q) = t;
+      - http_request.get:
+          # active products whose name contains the text, A-Z, first 3
+          url: !lambda |-
+            return std::string("${grocy_url}/api/objects/products?query%5B%5D=") +
+                   grocy::url_encode("name~" + id(g_search_q)) +
+                   "&query%5B%5D=" + grocy::url_encode("active=1") + "&order=name&limit=3";
+          request_headers:
+            GROCY-API-KEY: !secret grocy_reader__grocy_api_key
+            Accept: application/json
+          capture_response: true
+          max_response_buffer_size: 16384
+          on_response:
+            then:
+              - lambda: |-
+                  if (id(g_state) != 4) return;
+                  std::string t = id(g_query);
+                  while (!t.empty() && t.back() == ' ') t.pop_back();
+                  if (t != id(g_search_q)) return;       // typed on meanwhile: a newer search follows
+                  id(g_hit_ids).clear();
+                  id(g_hit_names).clear();
+                  const int sc = response->status_code;
+                  if (sc != 200) {
+                    id(g_search_msg) = "Grocy error " + std::to_string(sc);
+                    ESP_LOGW("search", "Grocy answered %d", sc);
+                  } else {
+                    JsonDocument filter;                  // keep only id and name of each product
+                    filter[0]["id"] = true;
+                    filter[0]["name"] = true;
+                    JsonDocument doc;
+                    DeserializationError err = deserializeJson(doc, body, DeserializationOption::Filter(filter));
+                    if (err && err != DeserializationError::IncompleteInput) {
+                      id(g_search_msg) = "Unexpected answer from Grocy";
+                      ESP_LOGW("search", "JSON error: %s", err.c_str());
+                    } else {
+                      for (JsonVariant p : doc.as<JsonArray>()) {
+                        JsonVariant v = p["id"];
+                        const int pid = v.is<const char *>() ? atoi(v.as<const char *>()) : v.as<int>();
+                        if (pid <= 0 || !p["name"].is<const char *>()) continue;
+                        id(g_hit_ids).push_back(pid);
+                        id(g_hit_names).push_back(p["name"].as<std::string>());
+                        if (id(g_hit_ids).size() >= 3) break;
+                      }
+                      id(g_search_msg) = id(g_hit_ids).empty() ? "No product matches" : "";
+                      ESP_LOGI("search", "'%s': %u match(es)", t.c_str(), (unsigned) id(g_hit_ids).size());
+                    }
+                  }
+                  id(g_dirty) = true;
+          on_error:
+            then:
+              - lambda: |-
+                  id(g_search_msg) = "Grocy unreachable";
+                  id(g_dirty) = true;
+
+  - id: pick_hit
+    parameters:
+      row: int
+    then:
+      - lambda: |-
+          if (id(g_state) != 4) return;
+          if (row < 0 || row >= (int) id(g_hit_ids).size()) return;
+          const int pid = id(g_hit_ids)[row];
+          const std::string nm = id(g_hit_names)[row];
+          ESP_LOGI("search", "Picked %s (product %d, mode %d)", nm.c_str(), pid, id(g_mode));
+          id(g_search_due) = 0;
+          id(g_pid) = pid;
+          id(g_code).clear();
+          id(g_scan_mode) = id(g_mode);
+          id(g_state) = 1;
+          id(g_name) = nm;
+          id(g_status) = "Looking up...";
+          id(wake).execute();
+          id(lookup).execute();
+
+  # keypad input while an item is staged
+  - id: handle_key
+    mode: queued
+    max_runs: 8
+    parameters:
+      key: int
+    then:
+      - lambda: |-
+          const char k = (char) key;
+          id(wake).execute();
+          if (id(g_state) == 4) {                     // searching by name: keys type like a phone
+            if (k >= 'A' && k <= 'C') id(pick_hit).execute(k - 'A');      // A B C = result 1 2 3
+            else if (k == '#') id(pick_hit).execute(0);                    // # = first result
+            else if (k == 'D') id(search_key).execute(id(g_query).empty() ? 27 : 8);   // delete / close
+            else if (k == '0') id(search_key).execute(32);                 // space
+            else if (k >= '2' && k <= '9') id(search_key).execute(1000 + (k - '0'));   // letters
+            return;
+          }
+          if (id(g_state) == 0 && k == 'A') { id(open_search).execute(); return; }
+          if (id(g_state) != 2) {
+            if (id(g_state) == 0) id(g_status) = "Scan an item first";
+            id(g_dirty) = true;
+            return;
+          }
+          id(g_touched) = true;
+          id(g_status).clear();
+          const bool purchase = id(g_scan_mode) == 2;
+          int &f = id(g_field);
+          std::string &ent = id(g_entry);
+          auto bad = [&](const char *msg) {
+            id(g_status) = msg;
+            id(buzzer).play("err:d=8,o=5,b=180:c,p,c");
+          };
+
+          // close the current field; false if the value is invalid
+          auto finish = [&]() -> bool {
+            if (f == 0) return true;
+            if (ent.empty() || ent == "0.") { f = 0; ent.clear(); return true; }  // keep old value
+            if (f == 1) {
+              id(g_price) = atof(ent.c_str());
+            } else if (f == 3) {
+              float q = atof(ent.c_str());
+              if (q <= 0) { bad("Qty must be > 0"); return false; }
+              id(g_qty) = q;
+            } else if (f == 2) {
+              if (ent == "*") {
+                id(g_bbd) = "2999-12-31";
+              } else {
+                auto now = id(sntp_clock).now();
+                if (!now.is_valid()) { bad("Clock not set yet"); return false; }
+                std::string d = grocy::entry_to_date(ent, now.year, now.month, now.day_of_month);
+                if (d.empty()) { bad("Bad date"); ent.clear(); return false; }
+                id(g_bbd) = d;
+              }
+            }
+            f = 0;
+            ent.clear();
+            return true;
+          };
+          auto start = [&](int nf) {
+            if (!finish()) return;
+            f = nf;
+            ent.clear();
+          };
+
+          if (k >= '0' && k <= '9') {
+            if (f == 0) { f = 3; ent.clear(); }      // a bare number sets the quantity
+            if (f == 2 && ent == "*") ent.clear();
+            if (ent.size() < 8) ent += k;
+          } else if (k == '*') {
+            if (f == 2) ent = "*";                    // best before: never
+            else if (f == 1 || f == 3) {
+              if (ent.find('.') == std::string::npos) ent += ent.empty() ? "0." : ".";
+            }
+          } else if (k == 'A') {
+            if (purchase) start(1); else bad("Price: purchase only");
+          } else if (k == 'B') {
+            if (purchase) start(2); else bad("Date: purchase only");
+          } else if (k == 'C') {
+            start(3);
+          } else if (k == 'D') {
+            if (f != 0) {
+              if (!ent.empty()) ent.pop_back(); else f = 0;
+            } else {
+              id(g_state) = 0; id(g_last_time) = millis();
+              id(g_status) = "Cancelled";
+              id(last_result).publish_state(id(g_name) + ": cancelled");
+              id(next_pending).execute();
+            }
+          } else if (k == '#') {
+            if (f != 0) finish();
+            else id(commit).execute();
+          }
+          id(g_dirty) = true;
+
+  - id: commit
+    then:
+      - lambda: |-
+          if (id(g_state) != 2) return;
+          id(g_state) = 3;
+          id(g_dirty) = true;
+          id(transact).execute();
+
+  # 2) add or consume
+  - id: transact
+    mode: queued
+    max_runs: 5
+    then:
+      - http_request.post:
+          url: !lambda |-
+            const std::string base = id(g_pid) > 0
+                ? std::string("${grocy_url}/api/stock/products/") + std::to_string(id(g_pid))
+                : std::string("${grocy_url}/api/stock/products/by-barcode/") + grocy::url_encode(id(g_code));
+            return base + (id(g_scan_mode) == 2 ? "/add" : "/consume");
+          request_headers:
+            GROCY-API-KEY: !secret grocy_reader__grocy_api_key
+            Content-Type: application/json
+            Accept: application/json
+          json: |-
+            root["amount"] = id(g_qty);
+            if (id(g_scan_mode) == 2) {
+              root["transaction_type"] = "purchase";
+              if (id(g_price) >= 0) root["price"] = id(g_price);
+              if (!id(g_bbd).empty()) root["best_before_date"] = id(g_bbd);
+            } else {
+              root["transaction_type"] = "consume";
+              root["spoiled"] = (id(g_scan_mode) == 1);
+            }
+          capture_response: true
+          on_response:
+            then:
+              - lambda: |-
+                  const int m = id(g_scan_mode);
+                  const int st = response->status_code;
+                  const float q = id(g_qty);
+                  if (st >= 200 && st < 300) {
+                    float ns = id(g_stock) + (m == 2 ? q : -q);
+                    const std::string &u = (ns == 1.0f) ? id(g_unit) : id(g_unit_pl);
+                    std::string verb = m == 2 ? "+" : "-";
+                    verb += grocy::num(q) + (m == 2 ? " added" : (m == 1 ? " spoiled" : " used"));
+                    id(g_status) = verb + "  now " + grocy::num(ns) + " " + u;
+                    id(buzzer).play("ok:d=16,o=6,b=200:c,g");
+                    id(g_flash_ok) = true;
+                    id(g_flash_until) = millis() + 900;
+                  } else {
+                    std::string msg = "Error " + std::to_string(st);
+                    if (m != 2 && id(g_stock) < q) {
+                      msg = id(g_stock) <= 0 ? "Not in stock" : "Only " + grocy::num(id(g_stock)) + " in stock";
+                    } else {
+                      json::parse_json(body, [&msg](JsonObject root) -> bool {
+                        if (root["error_message"].is<const char*>())
+                          msg = root["error_message"].as<std::string>();
+                        return true;
+                      });
+                    }
+                    if (msg.size() > 120) msg = msg.substr(0, 120);
+                    id(g_status) = msg;
+                    id(buzzer).play("err:d=8,o=5,b=180:c,p,c,p,c");
+                    id(g_flash_ok) = false;
+                    id(g_flash_until) = millis() + 1500;
+                  }
+                  id(g_state) = 0; id(g_last_time) = millis();
+                  id(last_product).publish_state(id(g_name));
+                  id(last_result).publish_state(id(g_name) + ": " + id(g_status));
+                  id(wake).execute();
+                  id(next_pending).execute();
+          on_error:
+            then:
+              - script.execute: report_unreachable
+
+  - id: report_unreachable
+    then:
+      - lambda: |-
+          id(g_status) = "Grocy unreachable";
+          id(g_state) = 0; id(g_last_time) = millis();
+          id(last_result).publish_state("Could not reach Grocy");
+          id(buzzer).play("err:d=4,o=4,b=120:c");
+          id(g_flash_ok) = false;
+          id(g_flash_until) = millis() + 1500;
+          id(wake).execute();
+          id(next_pending).execute();

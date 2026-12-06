@@ -1,0 +1,594 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Grocy Reader Wiring</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap">
+<style>
+/* Layout: bench sheet. A full wiring schematic (every part, every wire drawn), then one card per part with tick-off boxes. */
+:root {
+  --bg: #f1f4f1; --surface: #ffffff; --ink: #18211c; --muted: #56645b; --line: #d3dcd5;
+  --part: #f7faf7; --part-line: #3a4740; --board: #1d2923; --board-ink: #e9efe9; --pad: #c49a3c; --pad-off: #7d857f;
+  --accent: #1f6b58; --outline: #4b5650;
+  --n-v5: #cf3b3b; --n-v33: #e0861a; --n-gnd: #2c3330; --n-sda: #2f6bd6; --n-scl: #8b4fd0;
+  --n-spi: #0f8f86; --n-knob: #b2459a; --n-led: #c2780f; --n-sig: #6a7a20; --n-kp: #4f6d8a; --n-none: #9aa49e;
+  --w-yellow: #f0c419; --w-red: #d93636; --w-green: #23934a; --w-black: #151a17;
+  --font-body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #111613; --surface: #18201b; --ink: #e3ebe5; --muted: #9aaa9f; --line: #2b3630;
+    --part: #1e2722; --part-line: #8d9b92; --board: #0b100d; --board-ink: #dfe8e1; --pad: #d1a84b; --pad-off: #4d554f;
+    --accent: #5cc3a6; --outline: #a4b0a8;
+    --n-v5: #f06a6a; --n-v33: #f3a64a; --n-gnd: #b9c2bc; --n-sda: #6f9ff0; --n-scl: #b58cf0;
+    --n-spi: #3cc8bd; --n-knob: #e07fcc; --n-led: #e9a240; --n-sig: #b4c75a; --n-kp: #8fb0cf; --n-none: #66716b;
+    --w-yellow: #f2d43a; --w-red: #ee5b5b; --w-green: #3cbf68; --w-black: #050706;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #111613; --surface: #18201b; --ink: #e3ebe5; --muted: #9aaa9f; --line: #2b3630;
+  --part: #1e2722; --part-line: #8d9b92; --board: #0b100d; --board-ink: #dfe8e1; --pad: #d1a84b; --pad-off: #4d554f;
+  --accent: #5cc3a6; --outline: #a4b0a8;
+  --n-v5: #f06a6a; --n-v33: #f3a64a; --n-gnd: #b9c2bc; --n-sda: #6f9ff0; --n-scl: #b58cf0;
+  --n-spi: #3cc8bd; --n-knob: #e07fcc; --n-led: #e9a240; --n-sig: #b4c75a; --n-kp: #8fb0cf; --n-none: #66716b;
+  --w-yellow: #f2d43a; --w-red: #ee5b5b; --w-green: #3cbf68; --w-black: #050706;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--ink); font-family: var(--font-body); font-size: 15px; line-height: 1.5;
+  padding: 28px 16px 56px; margin: 0;
+}
+.wrap { max-width: 1080px; margin: 0 auto; display: grid; gap: 28px; }
+.wide { max-width: 1680px; margin: 28px auto; }
+h1 { font-size: 1.9rem; margin: 0; letter-spacing: -0.01em; text-wrap: balance; }
+h2 { font-size: 1.15rem; margin: 0; text-wrap: balance; }
+.lead { color: var(--muted); max-width: 72ch; margin: 6px 0 0; }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px; min-width: 0; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 14px; font-size: 0.85rem; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 18px; height: 4px; border-radius: 2px; display: inline-block; }
+.diagram { overflow-x: auto; margin-top: 12px; -webkit-overflow-scrolling: touch; }
+.diagram svg { display: block; width: 100%; min-width: 1150px; height: auto; }
+.scrollhint { display: none; font-size: 0.8rem; color: var(--muted); margin: 8px 0 0; }
+@media (max-width: 1180px) { .scrollhint { display: block; } }
+#sel { font-size: 0.95rem; margin: 10px 0 0; min-height: 1.5em; }
+#sel b { font-weight: 600; }
+.notes { margin: 12px 0 0; padding-left: 18px; font-size: 0.88rem; color: var(--muted); display: grid; gap: 4px; max-width: 110ch; }
+.notes b { color: var(--ink); font-weight: 600; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr)); gap: 16px; align-items: start; }
+.card { display: grid; gap: 10px; }
+.card header { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.count { font-family: var(--font-mono); font-size: 0.8rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+td { padding: 6px 4px; border-top: 1px solid var(--line); vertical-align: top; }
+tr:first-child td { border-top: 0; }
+td.chk { width: 26px; }
+td.to { text-align: right; white-space: nowrap; }
+.pin { font-family: var(--font-mono); font-weight: 600; padding: 1px 6px; border-radius: 4px; border: 1.5px solid currentColor; font-size: 0.8rem; white-space: nowrap; }
+.where { display: block; font-size: 0.75rem; color: var(--muted); font-family: var(--font-body); font-weight: 400; }
+tr.done td:not(.chk) { opacity: 0.45; }
+tr.hl td { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+tr[data-w] label { cursor: pointer; }
+input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--accent); margin: 2px 0 0; }
+input[type=checkbox]:focus-visible, button:focus-visible, svg .w:focus-visible, svg .part:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.unused { font-size: 0.82rem; color: var(--muted); }
+.callout { border-left: 3px solid var(--n-v33); padding: 4px 0 4px 12px; font-size: 0.9rem; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }
+button { font: inherit; font-size: 0.85rem; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); cursor: pointer; }
+button:hover { border-color: var(--accent); }
+svg .fb { font-family: var(--font-body); }
+svg .fm { font-family: var(--font-mono); }
+svg .w, svg .part { cursor: pointer; }
+svg.focus .w:not(.on), svg.focus .br:not(.on), svg.focus .part:not(.on) { opacity: 0.13; }
+svg .w.on path.c { stroke-width: 4.6; }
+@media (prefers-reduced-motion: no-preference) { svg .w, svg .br, svg .part { transition: opacity .15s; } tr td { transition: opacity .15s, background .15s; } }
+</style>
+</head>
+<body>
+
+<div class="wrap">
+  <div>
+    <h1>Grocy Reader Wiring</h1>
+    <p class="lead">Full wiring for the ESP32-S3-DevKitC-1 N16R8 build. Everything goes to one edge of the ESP, the one next to the port marked USB (GND, 5Vin, 14, 13 … from the USB end), drawn from the labelled side. Power, ground and I²C go through a small bus board. Click a wire or part to trace it; the wire list below has tick boxes for when you build it.</p>
+  </div>
+</div>
+
+<section class="panel wide" aria-labelledby="sch-h">
+  <div class="toolbar">
+    <h2 id="sch-h">Wiring schematic</h2>
+    <div class="legend" id="legend"></div>
+  </div>
+  <div class="diagram" id="diagram"></div>
+  <p class="scrollhint">Scroll sideways to see the whole drawing, or turn your phone.</p>
+  <p id="sel" aria-live="polite">Tap a wire or a part to trace it.</p>
+  <ul class="notes">
+    <li><b>ESP edge:</b> the ESP is drawn from its labelled side (the side the pins stick out of), USB-C ports at the top. The edge in use is the one next to the port marked USB. From the USB end it reads GND, 5Vin, 14, 13, 12, 11, 10, 9, 46, 3, 8, 18, 17, 16, 15, 7, 6, 5, 4, RST, 3V3, 3V3. Nothing goes to the other edge (GND, TX, RX, 1, 2, 42 … 19).</li>
+    <li><b>Which USB port:</b> the one marked USB (native USB). The firmware logs there; it also flashes and powers the board. The COM port works for flashing too.</li>
+    <li><b>Pins left free on purpose:</b> 46 and 3 (they decide how the chip starts up), 0 (BOOT button), 19 and 20 (the USB port), 35, 36 and 37 (used by the 8 MB PSRAM), TX and RX, i.e. 43 and 44 (wired to the COM port's chip, so they would fight the scanner), 48 (the board's own RGB LED).</li>
+    <li><b>Bus board:</b> use its four rows as labelled. The VCC row is 3.3 V, fed from the ESP's 3V3 pin. One wire from each row goes to the ESP (3V3, GND, 18, 17).</li>
+    <li><b>5V:</b> only three wires (ESP 5Vin, screen VCC, LED supply). Solder them together; they don't go on the bus board. Check first: with USB plugged in, 5Vin should read about 5 V. On some DevKitC clones it doesn't until the IN-OUT solder jumper on the back is bridged.</li>
+    <li><b>LED diode:</b> the 1N4007 drops the LED supply to ~4.3 V so the 3.3 V data line is read reliably. Mine work fine without it; add it if the LEDs flicker or show wrong colours.</li>
+    <li><b>Capacitor:</b> 470 µF (10 V or more) across the bus board's VCC and GND rows, stripe to GND. It stops the 3.3 V rail dipping when the rocker connects the scanner.</li>
+    <li><b>1 kΩ in the yellow wire:</b> stops ESP pin 5 feeding the scanner while the rocker is off.</li>
+    <li><b>Screen link:</b> the short link drawn above the screen header is soldered on the header itself: CTP_RST joined to LCD_RST. One wire then takes both to the VCC row.</li>
+    <li><b>Backlight:</b> LED goes to ESP pin 10 (PWM), so the screen can dim and go dark when idle.</li>
+    <li><b>Rocker = on/off for the whole unit:</b> supply side to the VCC row, other side to the scanner's red wire and, through 10 kΩ, to ESP pin 4. Off for 2 s: scanner unpowered, screen and LEDs off, ESP in deep sleep. On: it wakes and restarts. It has to be on for OTA updates and logs.</li>
+    <li><b>Keypad:</b> rows and columns go to the PCF8574 pins shown, which is what the firmware expects. Any order works as long as the pin lists in the firmware match; keypad pad numbering varies between keypads, so find rows and columns with a meter.</li>
+  </ul>
+</section>
+
+<div class="wrap">
+  <section class="panel">
+    <p class="callout" style="margin:0">The screen's VCC goes to 5V, not 3V3: its board has its own 3.3 V regulator (U1), and that keeps the screen's current off the ESP's regulator.</p>
+  </section>
+
+  <div class="toolbar">
+    <h2>Wires by part</h2>
+    <button type="button" id="clear">Clear all ticks</button>
+  </div>
+  <div class="cards" id="cards"></div>
+</div>
+
+<script>
+const NETS = {
+  v5:   { label: "5 V",            v: "--n-v5" },
+  v33:  { label: "3.3 V",          v: "--n-v33" },
+  gnd:  { label: "Ground",         v: "--n-gnd" },
+  sda:  { label: "I²C SDA",        v: "--n-sda" },
+  scl:  { label: "I²C SCL",        v: "--n-scl" },
+  spi:  { label: "Screen",         v: "--n-spi" },
+  knob: { label: "Knob",           v: "--n-knob" },
+  kp:   { label: "Keypad",         v: "--n-kp" },
+  led:  { label: "LED data",       v: "--n-led" },
+  sig:  { label: "Buzzer / sense", v: "--n-sig" },
+  none: { label: "Not connected",  v: "--n-none" },
+};
+const css = n => `var(${NETS[n].v})`;
+
+// ESP edge in use, from the USB end. On the board it is the edge numbered 1–22 from the antenna end.
+const EDGE = ["GND", "5Vin", "14", "13", "12", "11", "10", "9", "46", "3", "8", "18", "17", "16", "15", "7", "6", "5", "4", "RST", "3V3", "3V3"];
+const ROW = i => 230 + 44 * i;
+const R = p => ROW(EDGE.indexOf(p));
+const PX = 324;                    // wire start: centre of the ESP pads
+const where = {};
+const ord = n => n + (n % 10 === 1 && n !== 11 ? "st" : n % 10 === 2 && n !== 12 ? "nd" : n % 10 === 3 && n !== 13 ? "rd" : "th");
+EDGE.forEach((p, i) => { if (!where[p]) where[p] = `${ord(i + 1)} pin from the USB end`; });
+
+// ---------- drawing helpers ----------
+const W = 1650, H = 1250;
+const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+// The drawing is laid out chip side up, then mirrored as a whole so it shows the labelled side
+// (the side the pins stick out of). Text is flipped back so it reads normally.
+const MIRROR = true;
+const SWAP = { start: "end", end: "start", middle: "middle" };
+function T(x, y, s, o = {}) {
+  const tf = [];
+  if (MIRROR) tf.push(`matrix(-1 0 0 1 ${2 * x} 0)`);
+  if (o.rot) tf.push(`rotate(${o.rot} ${x} ${y})`);
+  const rot = tf.length ? ` transform="${tf.join(" ")}"` : "";
+  const anchor = MIRROR ? SWAP[o.anchor || "start"] : (o.anchor || "start");
+  return `<text x="${x}" y="${y}" font-size="${o.size || 12}" text-anchor="${anchor}"${o.weight ? ` font-weight="${o.weight}"` : ""}${rot} class="${o.mono ? "fm" : "fb"}" style="fill:${o.fill || "var(" + (o.color || "--ink") + ")"}">${s}</text>`;
+}
+const box = (x, y, w, h) => `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="7" style="fill:var(--part);stroke:var(--part-line)" stroke-width="1.5"/>`;
+const dotPin = (x, y) => `<circle cx="${x}" cy="${y}" r="3.6" style="fill:var(--part-line)"/>`;
+const X = (x, y, r = 4.5) => `<path d="M${x - r} ${y - r}L${x + r} ${y + r}M${x + r} ${y - r}L${x - r} ${y + r}" style="stroke:var(--n-none)" stroke-width="2.2" stroke-linecap="round"/>`;
+const nc = (x, y, dx, dy) => `<line x1="${x}" y1="${y}" x2="${x + dx}" y2="${y + dy}" style="stroke:var(--n-none)" stroke-width="2.4"/>` + X(x + dx, y + dy);
+
+const WIRES = [];
+function wire(id, o) {
+  o.id = id; o.col = o.color || css(o.net); o.w = o.bus ? 5 : 3.2;
+  if (!Array.isArray(o.segs[0][0])) o.segs = [o.segs];
+  WIRES.push(o);
+}
+
+// ---------- layout constants ----------
+// Screen header, as seen from the BACK of the screen (where the header is), left to right
+const SCR = ["VCC", "GND", "LCD_CS", "LCD_RST", "LCD_RS", "SDI", "SCK", "LED", "SDO", "CTP_SCL", "CTP_RST", "CTP_SDA", "CTP_INT", "SD_CS"];
+const SX = n => 380 + 52 * SCR.indexOf(n);
+const HY = 103;                                   // header pin wire end
+// Bus board rows drawn as bars
+const BX = { scl: 1180, v33: 1220, sda: 1260, gnd: 1300 };
+// PCF8574 and keypad
+const PY = { scl: 250, sda: 290, vcc: 330, gnd: 370 };
+const PPX = j => 1390 + 24 * j;                   // P0..P7 on the PCF's bottom edge
+const PCF_B = 470, KP_T = 640;
+
+// ---------- wires: screen ----------
+wire("scr-cs",  { net: "spi", segs: [[PX, R("14")], [SX("LCD_CS"), R("14")], [SX("LCD_CS"), HY]], parts: ["screen", "esp"], title: "Screen LCD_CS → ESP 14" });
+wire("scr-rs",  { net: "spi", segs: [[PX, R("13")], [SX("LCD_RS"), R("13")], [SX("LCD_RS"), HY]], parts: ["screen", "esp"], title: "Screen LCD_RS (DC) → ESP 13" });
+wire("scr-sdi", { net: "spi", segs: [[PX, R("12")], [SX("SDI"), R("12")], [SX("SDI"), HY]], parts: ["screen", "esp"], title: "Screen SDI (MOSI) → ESP 12" });
+wire("scr-sck", { net: "spi", segs: [[PX, R("11")], [SX("SCK"), R("11")], [SX("SCK"), HY]], parts: ["screen", "esp"], title: "Screen SCK → ESP 11" });
+wire("scr-led", { net: "spi", segs: [[PX, R("10")], [SX("LED"), R("10")], [SX("LED"), HY]], parts: ["screen", "esp"], title: "Screen LED (backlight) → ESP 10" });
+wire("scr-gnd", { net: "gnd", segs: [[SX("GND"), HY], [SX("GND"), R("GND")]], dots: [[SX("GND"), R("GND")]], parts: ["screen"], title: "Screen GND → the ESP GND wire (GND row)" });
+wire("scr-vcc", { net: "v5", segs: [[SX("VCC"), HY], [SX("VCC"), R("5Vin")]], dots: [[SX("VCC"), R("5Vin")]], parts: ["screen"], title: "Screen VCC → 5V joint" });
+wire("scr-link", { net: "v33", segs: [[[SX("LCD_RST"), 100], [SX("LCD_RST"), 89], [SX("CTP_RST"), 89], [SX("CTP_RST"), 100]]], dots: [[SX("LCD_RST"), 89], [SX("CTP_RST"), 89]], parts: ["screen"], title: "Link on the screen header: LCD_RST joined to CTP_RST" });
+wire("scr-ctpscl", { net: "scl", segs: [[SX("CTP_SCL"), HY], [SX("CTP_SCL"), 185], [BX.scl, 185]], dots: [[BX.scl, 185]], parts: ["screen"], title: "Screen CTP_SCL → SCL row of the bus board" });
+wire("scr-ctprst", { net: "v33", segs: [[SX("CTP_RST"), HY], [SX("CTP_RST"), 170], [BX.v33, 170]], dots: [[BX.v33, 170]], parts: ["screen"], title: "Screen CTP_RST (and LCD_RST, linked) → VCC row (3V3)" });
+wire("scr-ctpsda", { net: "sda", segs: [[SX("CTP_SDA"), HY], [SX("CTP_SDA"), 155], [BX.sda, 155]], dots: [[BX.sda, 155]], parts: ["screen"], title: "Screen CTP_SDA → SDA row of the bus board" });
+
+// ---------- wires: ESP power and I2C ----------
+wire("esp-gnd", { net: "gnd", segs: [[PX, R("GND")], [BX.gnd, R("GND")]], parts: ["esp"], title: "ESP GND → GND row (the screen's GND joins this wire)" });
+wire("esp-5v",  { net: "v5", segs: [[PX, R("5Vin")], [1140, R("5Vin")], [1140, 520], [740, 520]], diode: [900, 520], parts: ["esp", "leds", "screen"], title: "5V joint: ESP 5V, screen VCC, and the LEDs through the 1N4007 (stripe towards the LEDs)" });
+wire("esp-sda", { net: "sda", segs: [[PX, R("18")], [BX.sda, R("18")]], dots: [[BX.sda, R("18")]], parts: ["esp"], title: "ESP 18 → SDA row of the bus board" });
+wire("esp-scl", { net: "scl", segs: [[PX, R("17")], [BX.scl, R("17")]], parts: ["esp"], title: "ESP 17 → SCL row of the bus board" });
+wire("esp-3v3", { net: "v33", segs: [[PX, R("3V3")], [BX.v33, R("3V3")]], dots: [[BX.v33, R("3V3")]], parts: ["esp"], title: "ESP 3V3 → VCC row of the bus board" });
+
+// ---------- wires: LEDs, buzzer ----------
+wire("esp-led", { net: "led", segs: [[PX, R("9")], [450, R("9")]], parts: ["esp", "leds"], title: "ESP 9 → DI of the − LED" });
+wire("led-d",   { net: "led", segs: [[[520, 538], [560, 538]], [[630, 538], [670, 538]]], parts: ["leds"], title: "LED data chain: − DO → X DI, X DO → + DI" });
+wire("led-5",   { net: "v5",  segs: [[[520, 520], [560, 520]], [[630, 520], [670, 520]]], parts: ["leds"], title: "LED 5V links between neighbouring boards" });
+wire("led-g",   { net: "gnd", segs: [[[520, 556], [560, 556]], [[630, 556], [670, 556]]], parts: ["leds"], title: "LED GND links between neighbouring boards" });
+wire("led-gnd", { net: "gnd", segs: [[740, 556], [BX.gnd, 556]], dots: [[BX.gnd, 556]], parts: ["leds"], title: "GND of the + LED → GND row" });
+wire("esp-buz", { net: "sig", segs: [[[PX, R("8")], [380, R("8")]], [[440, R("8")], [582, R("8")]]], res: [380, 440, R("8"), "100 Ω"], parts: ["esp", "buzzer"], title: "ESP 8 → 100 Ω resistor → buzzer" });
+wire("buz-gnd", { net: "gnd", segs: [[618, R("8")], [BX.gnd, R("8")]], dots: [[BX.gnd, R("8")]], parts: ["buzzer"], title: "Buzzer other leg → GND row" });
+
+// ---------- wires: knob ----------
+wire("esp-clk", { net: "knob", segs: [[PX, R("16")], [520, R("16")]], parts: ["esp", "knob"], title: "ESP 16 → knob CLK" });
+wire("esp-dt",  { net: "knob", segs: [[PX, R("15")], [520, R("15")]], parts: ["esp", "knob"], title: "ESP 15 → knob DT" });
+wire("esp-sw",  { net: "knob", segs: [[PX, R("7")], [520, R("7")]], parts: ["esp", "knob"], title: "ESP 7 → knob SW" });
+wire("knob-v",  { net: "v33", segs: [[700, R("16")], [BX.v33, R("16")]], dots: [[BX.v33, R("16")]], parts: ["knob"], title: "Knob + → VCC row (3V3)" });
+wire("knob-g",  { net: "gnd", segs: [[700, R("15")], [BX.gnd, R("15")]], dots: [[BX.gnd, R("15")]], parts: ["knob"], title: "Knob GND → GND row" });
+
+// ---------- wires: scanner and rocker ----------
+wire("scn-black",  { color: "var(--w-black)",  outline: true, segs: [[PX, R("6")], [720, R("6")]], parts: ["scanner", "esp"], title: "Scanner black wire (pin 2, TXD) → ESP 6" });
+wire("scn-yellow", { color: "var(--w-yellow)", outline: true, segs: [[[PX, R("5")], [380, R("5")]], [[440, R("5")], [720, R("5")]]], res: [380, 440, R("5"), "1 kΩ"], parts: ["scanner", "esp"], title: "Scanner yellow wire (pin 3, RXD) → 1 kΩ resistor → ESP 5" });
+wire("scn-green",  { color: "var(--w-green)",  outline: true, segs: [[960, R("6")], [BX.gnd, R("6")]], dots: [[BX.gnd, R("6")]], parts: ["scanner"], title: "Scanner green wire (pin 4, GND) → GND row" });
+wire("scn-red",    { color: "var(--w-red)",    outline: true, segs: [[960, R("5")], [990, R("5")], [990, R("4")], [1010, R("4")]], dots: [[990, R("4")]], dotColor: "var(--outline)", parts: ["scanner", "rocker"], title: "Scanner red wire (pin 1, VCC) → rocker, scanner side" });
+wire("esp-sense",  { net: "sig", segs: [[[PX, R("4")], [380, R("4")]], [[440, R("4")], [990, R("4")]]], res: [380, 440, R("4"), "10 kΩ"], parts: ["esp", "rocker"], title: "ESP 4 → 10 kΩ resistor → rocker, scanner side" });
+wire("rock-1",     { net: "v33", segs: [[1110, 1040], [BX.v33, 1040]], dots: [[BX.v33, 1040]], parts: ["rocker"], title: "Rocker, supply side → VCC row (3V3)" });
+
+// ---------- wires: PCF8574 and keypad ----------
+wire("pcf-scl", { net: "scl", segs: [[1360, PY.scl], [BX.scl, PY.scl]], dots: [[BX.scl, PY.scl]], parts: ["pcf"], title: "PCF8574 SCL → SCL row" });
+wire("pcf-sda", { net: "sda", segs: [[1360, PY.sda], [BX.sda, PY.sda]], dots: [[BX.sda, PY.sda]], parts: ["pcf"], title: "PCF8574 SDA → SDA row" });
+wire("pcf-vcc", { net: "v33", segs: [[1360, PY.vcc], [BX.v33, PY.vcc]], dots: [[BX.v33, PY.vcc]], parts: ["pcf"], title: "PCF8574 VCC → VCC row (3V3)" });
+wire("pcf-gnd", { net: "gnd", segs: [[1360, PY.gnd], [BX.gnd, PY.gnd]], dots: [[BX.gnd, PY.gnd]], parts: ["pcf"], title: "PCF8574 GND → GND row" });
+// keypad lines → PCF8574 pins, as in the firmware: rows R1-R4 → P3 P2 P1 P0, columns C1-C4 → P7 P5 P6 P4
+const KPL = [["R1", 3], ["R2", 2], ["R3", 1], ["R4", 0], ["C1", 7], ["C2", 5], ["C3", 6], ["C4", 4]];
+const KX = i => PPX(KPL[i][1]);   // each keypad line drawn straight under its PCF8574 pin
+KPL.forEach(([name, p], i) => {
+  wire(`kp-${name}`, { net: "kp", segs: [[PPX(p), PCF_B], [PPX(p), KP_T]], parts: ["keypad", "pcf"], title: `Keypad ${name} → PCF8574 P${p}` });
+});
+
+// ---------- bus board rows (bars) ----------
+wire("bus-scl", { net: "scl", bus: true, segs: [[BX.scl, 185], [BX.scl, R("17")]], parts: ["esp", "pcf", "screen"], title: "SCL row of the bus board: ESP 17, PCF8574 SCL, screen CTP_SCL" });
+wire("bus-v33", { net: "v33", bus: true, segs: [[BX.v33, 170], [BX.v33, 1180]], parts: ["esp", "pcf", "screen", "knob", "rocker"], title: "VCC row of the bus board (3V3): ESP 3V3, PCF8574, knob +, screen CTP_RST/LCD_RST, rocker, capacitor +" });
+wire("bus-sda", { net: "sda", bus: true, segs: [[BX.sda, 155], [BX.sda, R("18")]], parts: ["esp", "pcf", "screen"], title: "SDA row of the bus board: ESP 18, PCF8574 SDA, screen CTP_SDA" });
+wire("bus-gnd", { net: "gnd", bus: true, segs: [[BX.gnd, R("GND")], [BX.gnd, 1180]], parts: ["esp", "pcf", "screen", "knob", "scanner", "buzzer", "leds"], title: "GND row of the bus board: ESP GND, screen, PCF8574, knob, buzzer, LEDs, scanner green, capacitor −" });
+
+// ---------- crossings: verticals hop over horizontals ----------
+const segList = w => w.segs.flatMap(pl => pl.slice(1).map((p, i) => [pl[i], p]));
+const BRIDGES = [];
+for (let i = 0; i < WIRES.length; i++) for (let j = i + 1; j < WIRES.length; j++) {
+  for (const a of segList(WIRES[i])) for (const b of segList(WIRES[j])) {
+    const aH = a[0][1] === a[1][1], bH = b[0][1] === b[1][1];
+    if (aH === bH) continue;
+    const [h, v, top, under] = aH ? [a, b, WIRES[j], WIRES[i]] : [b, a, WIRES[i], WIRES[j]];
+    const y = h[0][1], x = v[0][0];
+    const inH = x > Math.min(h[0][0], h[1][0]) + 1 && x < Math.max(h[0][0], h[1][0]) - 1;
+    const inV = y > Math.min(v[0][1], v[1][1]) + 1 && y < Math.max(v[0][1], v[1][1]) - 1;
+    if (inH && inV) BRIDGES.push({ x, y, top, under });
+  }
+}
+
+function pathD(w) { return w.segs.map(pl => "M" + pl.map(p => p.join(" ")).join("L")).join(""); }
+function wireSvg(w) {
+  const d = pathD(w);
+  let g = `<g class="w" data-id="${w.id}" data-parts="${w.parts.join(" ")}" tabindex="0" role="button" aria-label="${esc(w.title)}">`;
+  g += `<path d="${d}" stroke="transparent" stroke-width="16" fill="none"/>`;
+  if (w.outline) g += `<path d="${d}" style="stroke:var(--outline)" stroke-width="${w.w + 2.6}" fill="none" stroke-linejoin="round"/>`;
+  g += `<path class="c" d="${d}" style="stroke:${w.col}" stroke-width="${w.w}" fill="none" stroke-linejoin="round" stroke-linecap="round"/>`;
+  if (w.res) {
+    const [x1, x2, y, lab] = w.res;
+    g += `<rect x="${x1}" y="${y - 8}" width="${x2 - x1}" height="16" rx="2" style="fill:var(--surface);stroke:${w.col}" stroke-width="2.6"/>`;
+    g += T((x1 + x2) / 2, y - 13, lab, { anchor: "middle", size: 12, weight: 600 });
+  }
+  if (w.diode) {
+    const [x, y] = w.diode;   // current flows right to left: anode right (5V), stripe left (towards the LEDs)
+    g += `<rect x="${x - 12}" y="${y - 11}" width="24" height="22" style="fill:var(--surface)"/>`;
+    g += `<path d="M${x + 9} ${y - 9}L${x + 9} ${y + 9}L${x - 7} ${y}Z" style="fill:${w.col}"/>`;
+    g += `<line x1="${x - 8}" y1="${y - 10}" x2="${x - 8}" y2="${y + 10}" style="stroke:${w.col}" stroke-width="3.4"/>`;
+    g += `<line x1="${x - 12}" y1="${y}" x2="${x + 12}" y2="${y}" style="stroke:${w.col}" stroke-width="${w.w}"/>`;
+  }
+  (w.dots || []).forEach(([x, y]) => g += `<circle cx="${x}" cy="${y}" r="5.5" style="fill:${w.dotColor || w.col};stroke:var(--surface)" stroke-width="1.5"/>`);
+  return g + `</g>`;
+}
+function bridgeSvg(b) {
+  const uw = b.under.w + (b.under.outline ? 2.6 : 0) + 3;
+  let g = `<g class="br" data-id="${b.top.id}"><rect x="${b.x - 7}" y="${b.y - uw / 2}" width="14" height="${uw}" style="fill:var(--surface)"/>`;
+  const d = `M${b.x} ${b.y - 10}V${b.y + 10}`;
+  if (b.top.outline) g += `<path d="${d}" style="stroke:var(--outline)" stroke-width="${b.top.w + 2.6}"/>`;
+  return g + `<path d="${d}" style="stroke:${b.top.col}" stroke-width="${b.top.w}"/></g>`;
+}
+
+// ---------- parts ----------
+const PARTSVG = [];
+function part(id, label, svg) { PARTSVG.push(`<g class="part" data-part="${id}" tabindex="0" role="button" aria-label="${esc(label)}">${svg}</g>`); }
+
+// Screen
+(() => {
+  let s = box(340, 20, 760, 60);
+  s += T(360, 43, '3.5″ screen', { size: 15, weight: 700 }) + T(456, 43, "ST7796 + touch · header order as seen from the front (VCC at the right-hand end)", { size: 12, color: "--muted" });
+  SCR.forEach(n => {
+    const x = SX(n);
+    s += T(x, 72, n, { anchor: "middle", size: 10.5, mono: true });
+    s += `<rect x="${x - 8}" y="96" width="16" height="14" rx="2" style="fill:var(--pad)"/>`;
+  });
+  ["SDO", "CTP_INT", "SD_CS"].forEach(n => s += nc(SX(n), 110, 0, 14));
+  part("screen", "3.5 inch screen", s);
+})();
+
+// ESP32-S3-DevKitC-1
+(() => {
+  let s = T(250, 122, "ESP32-S3-DevKitC-1 N16R8", { anchor: "middle", size: 14, weight: 700 });
+  s += T(250, 140, "labelled side facing you, USB ports at the top", { anchor: "middle", size: 11, color: "--muted" });
+  s += `<rect x="150" y="190" width="200" height="1012" rx="8" style="fill:var(--board)"/>`;
+  [[182, "COM"], [270, "USB"]].forEach(([x, n]) => s += `<rect x="${x}" y="164" width="48" height="30" rx="7" fill="#a9b3ad" stroke="#6b766f"/>` + T(x + 24, 216, n, { anchor: "middle", size: 11, weight: 600, mono: true, fill: "var(--board-ink)" }));
+  // WROOM-1 module, antenna at the far end
+  s += `<rect x="202" y="930" width="96" height="236" rx="3" fill="none" stroke="#9aa4a8" stroke-width="1.5" stroke-dasharray="5 4"/>`;
+  s += T(250, 1040, "module", { anchor: "middle", size: 11, mono: true, fill: "var(--board-ink)" }) + T(250, 1056, "on the", { anchor: "middle", size: 10, fill: "var(--board-ink)" }) + T(250, 1070, "other side", { anchor: "middle", size: 10, fill: "var(--board-ink)" });
+  s += `<rect x="202" y="1166" width="96" height="58" rx="3" fill="#20563f" stroke="#7b858a"/>`;
+  s += `<path d="M212 1180H288M212 1180V1210H232V1190H252V1210H272V1190H288" fill="none" stroke="#c49a3c" stroke-width="2"/>`;
+  s += T(250, 1242, "antenna end", { anchor: "middle", size: 11, color: "--muted" });
+  // other edge: unused
+  for (let i = 0; i < 22; i++) s += `<rect x="162" y="${ROW(i) - 10}" width="28" height="20" rx="4" style="fill:var(--pad-off)"/>`;
+  s += T(138, 700, "other edge: nothing connected", { anchor: "middle", size: 11.5, color: "--muted", rot: -90 });
+  // edge in use
+  EDGE.forEach((id, i) => {
+    const y = ROW(i);
+    s += `<rect x="310" y="${y - 12}" width="28" height="24" rx="4" style="fill:var(--pad)"/>`;
+    s += T(324, y + 4.5, id, { anchor: "middle", size: id.length > 2 ? 9 : 12, weight: 600, mono: true, fill: "#1d2923" });
+  });
+  [["46", "free (start-up pin)"], ["3", "free (start-up pin)"], ["RST", "free"]].forEach(([p, t]) => s += T(356, R(p) + 4, t, { size: 11, color: "--muted" }));
+  s += T(356, ROW(21) + 4, "free (second 3V3 pin)", { size: 11, color: "--muted" });
+  part("esp", "ESP32-S3-DevKitC-1", s);
+})();
+
+// LEDs
+(() => {
+  let s = "";
+  [["−", 450], ["X", 560], ["+", 670]].forEach(([n, x]) => {
+    s += box(x, 504, 70, 72);
+    s += `<rect x="${x + 27}" y="512" width="16" height="16" rx="2" style="fill:var(--surface);stroke:var(--part-line)" stroke-width="1"/><circle cx="${x + 35}" cy="520" r="4" style="fill:var(--n-led)"/>`;
+    s += T(x + 35, 568, n + " LED", { anchor: "middle", size: 11, weight: 700 });
+    [["5V", 520], ["DI", 538], ["G", 556]].forEach(([p, y]) => s += T(x + 4, y + 3.5, p, { size: 8.5, mono: true, color: "--muted" }) + dotPin(x, y));
+    [["5V", 520], ["DO", 538], ["G", 556]].forEach(([p, y]) => s += T(x + 66, y + 3.5, p, { anchor: "end", size: 8.5, mono: true, color: "--muted" }) + dotPin(x + 70, y));
+  });
+  s += T(900, 500, "1N4007 (optional), stripe towards the LEDs", { anchor: "middle", size: 11, weight: 600 });
+  part("leds", "Mode LEDs", s);
+})();
+
+// Buzzer
+(() => {
+  const y = R("8");
+  let s = `<circle cx="600" cy="${y}" r="18" style="fill:var(--part);stroke:var(--part-line)" stroke-width="1.5"/><circle cx="600" cy="${y}" r="5" style="fill:var(--part-line)"/>`;
+  s += T(600, y - 26, "Buzzer", { anchor: "middle", size: 12.5, weight: 700 });
+  s += dotPin(582, y) + dotPin(618, y);
+  part("buzzer", "Buzzer", s);
+})();
+
+// Knob
+(() => {
+  let s = box(520, 780, 180, 130);
+  s += T(610, 800, "Knob (KY-040)", { anchor: "middle", size: 12.5, weight: 700 });
+  [["CLK", R("16")], ["DT", R("15")], ["SW", R("7")]].forEach(([n, y]) => s += T(528, y + 4, n, { size: 11, mono: true }) + dotPin(520, y));
+  [["+", R("16")], ["GND", R("15")]].forEach(([n, y]) => s += T(692, y + 4, n, { anchor: "end", size: 11, mono: true }) + dotPin(700, y));
+  s += `<circle cx="625" cy="862" r="17" style="fill:none;stroke:var(--part-line)" stroke-width="1.5"/><circle cx="625" cy="862" r="6" style="fill:var(--part-line)"/>`;
+  s += T(610, 904, "header: GND + SW DT CLK", { anchor: "middle", size: 9.5, color: "--muted" });
+  part("knob", "Knob", s);
+})();
+
+// Scanner
+(() => {
+  let s = box(720, 914, 240, 86);
+  s += T(728, R("6") + 4, "2 TXD", { size: 11, mono: true }) + dotPin(720, R("6"));
+  s += T(728, R("5") + 4, "3 RXD", { size: 11, mono: true }) + dotPin(720, R("5"));
+  s += T(952, R("6") + 4, "4 GND", { anchor: "end", size: 11, mono: true }) + dotPin(960, R("6"));
+  s += T(952, R("5") + 4, "1 VCC", { anchor: "end", size: 11, mono: true }) + dotPin(960, R("5"));
+  s += T(840, 950, "GROW GM861", { anchor: "middle", size: 12.5, weight: 700 });
+  s += T(840, 966, "3.3 V only", { anchor: "middle", size: 11, color: "--muted" });
+  s += T(840, 990, "5 blue, 6 white (USB): insulate", { anchor: "middle", size: 10, color: "--muted" });
+  s += T(660, R("6") - 8, "black", { anchor: "middle", size: 11, color: "--muted" }) + T(660, R("5") - 8, "yellow", { anchor: "middle", size: 11, color: "--muted" });
+  s += T(1040, R("6") - 8, "green", { anchor: "middle", size: 11, color: "--muted" }) + T(975, R("5") - 8, "red", { anchor: "middle", size: 11, color: "--muted" });
+  part("scanner", "GROW GM861 scanner", s);
+})();
+
+// Rocker
+(() => {
+  let s = box(1010, 1000, 100, 62);
+  s += `<path d="M1026 1040L1048 1040L1074 1020M1074 1040L1090 1040" style="stroke:var(--part-line);fill:none" stroke-width="2" stroke-linecap="round"/>`;
+  s += dotPin(1010, R("4")) + dotPin(1110, 1040);
+  s += T(1060, 1080, "Rocker", { anchor: "middle", size: 12.5, weight: 700 });
+  s += T(1060, 1095, "scanner power", { anchor: "middle", size: 10.5, color: "--muted" });
+  part("rocker", "Rocker switch", s);
+})();
+
+// PCF8574
+(() => {
+  let s = box(1360, 220, 240, PCF_B - 220);
+  [["SCL", PY.scl], ["SDA", PY.sda], ["VCC", PY.vcc], ["GND", PY.gnd]].forEach(([n, y]) => s += T(1368, y + 4, n, { size: 11, mono: true }) + dotPin(1360, y));
+  for (let j = 0; j < 8; j++) s += T(PPX(j), PCF_B - 8, "P" + j, { anchor: "middle", size: 9.5, mono: true }) + dotPin(PPX(j), PCF_B);
+  s += T(1500, 300, "PCF8574", { anchor: "middle", size: 15, weight: 700 });
+  s += T(1500, 318, "keypad board", { anchor: "middle", size: 11.5, color: "--muted" });
+  s += T(1500, 350, "A0 A1 A2 → GND", { anchor: "middle", size: 11.5, color: "--muted" });
+  s += T(1500, 366, "(address 0x20)", { anchor: "middle", size: 11.5, color: "--muted" });
+  part("pcf", "PCF8574 keypad board", s);
+})();
+
+// Keypad
+(() => {
+  let s = box(1370, KP_T, 230, 260);
+  KPL.forEach(([name], i) => s += T(KX(i), KP_T + 18, name, { anchor: "middle", size: 9.5, mono: true }) + dotPin(KX(i), KP_T));
+  s += T(1485, KP_T + 50, "Keypad 4 × 4", { anchor: "middle", size: 13, weight: 700 });
+  for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++)
+    s += `<rect x="${1441 + c * 26}" y="${KP_T + 70 + r * 26}" width="20" height="20" rx="3" style="fill:none;stroke:var(--part-line)" stroke-width="1"/>`;
+  s += T(1485, KP_T + 196, "R1 = top row (1 2 3 A)", { anchor: "middle", size: 10.5, color: "--muted" });
+  s += T(1485, KP_T + 212, "C1 = left column (1 4 7 *)", { anchor: "middle", size: 10.5, color: "--muted" });
+  part("keypad", "Keypad", s);
+})();
+
+// Labels, capacitor and key
+let extra = "";
+[["scl", "SCL row"], ["v33", "VCC row (3V3)"], ["sda", "SDA row"], ["gnd", "GND row"]].forEach(([k, t]) =>
+  extra += T(BX[k] + 15, 450, t, { anchor: "middle", size: 11, weight: 600, color: "--n-" + k, rot: -90 }));
+extra += T(1240, 1220, "bus board rows", { anchor: "middle", size: 12, weight: 700 });
+extra += T(1130, R("5Vin") - 8, "5V joint (three wires soldered together)", { anchor: "end", size: 11.5, weight: 600, color: "--n-v5" });
+// 470 µF capacitor across the VCC and GND rows
+(() => {
+  const y = 1180, a = BX.v33, b = BX.gnd, m = (a + b) / 2;
+  extra += `<line x1="${a}" y1="${y}" x2="${m - 5}" y2="${y}" style="stroke:var(--n-v33)" stroke-width="3.2"/><line x1="${m - 5}" y1="${y - 12}" x2="${m - 5}" y2="${y + 12}" style="stroke:var(--n-v33)" stroke-width="3.6"/>`;
+  extra += `<line x1="${m + 5}" y1="${y - 12}" x2="${m + 5}" y2="${y + 12}" style="stroke:var(--n-gnd)" stroke-width="3.6"/><line x1="${m + 5}" y1="${y}" x2="${b}" y2="${y}" style="stroke:var(--n-gnd)" stroke-width="3.2"/>`;
+  extra += `<circle cx="${a}" cy="${y}" r="5.5" style="fill:var(--n-v33);stroke:var(--surface)" stroke-width="1.5"/><circle cx="${b}" cy="${y}" r="5.5" style="fill:var(--n-gnd);stroke:var(--surface)" stroke-width="1.5"/>`;
+  extra += T(1196, 1176, "470 µF", { anchor: "end", size: 11.5, weight: 600 }) + T(1196, 1191, "stripe to GND", { anchor: "end", size: 10.5, color: "--muted" });
+})();
+(() => {
+  const x = 1350, y = 966;
+  let k = `<rect x="${x}" y="${y}" width="285" height="172" rx="8" style="fill:none;stroke:var(--line)" stroke-width="1.5"/>`;
+  k += T(x + 14, y + 24, "How to read this", { size: 12.5, weight: 700 });
+  const row = (i, icon, text) => { const yy = y + 52 + i * 28; k += icon(x + 30, yy) + T(x + 58, yy + 4, text, { size: 12 }); };
+  row(0, (cx, cy) => `<line x1="${cx - 16}" y1="${cy}" x2="${cx + 16}" y2="${cy}" style="stroke:var(--ink)" stroke-width="3"/><line x1="${cx}" y1="${cy}" x2="${cx}" y2="${cy + 14}" style="stroke:var(--ink)" stroke-width="3"/><circle cx="${cx}" cy="${cy}" r="5.5" style="fill:var(--ink)"/>`, "dot: these wires are joined");
+  row(1, (cx, cy) => `<line x1="${cx - 16}" y1="${cy}" x2="${cx - 6}" y2="${cy}" style="stroke:var(--ink)" stroke-width="3"/><line x1="${cx + 6}" y1="${cy}" x2="${cx + 16}" y2="${cy}" style="stroke:var(--ink)" stroke-width="3"/><line x1="${cx}" y1="${cy - 11}" x2="${cx}" y2="${cy + 11}" style="stroke:var(--ink)" stroke-width="3"/>`, "gap: wires cross, not joined");
+  row(2, (cx, cy) => X(cx, cy, 5), "leave this pin unconnected");
+  row(3, (cx, cy) => `<line x1="${cx}" y1="${cy - 14}" x2="${cx}" y2="${cy + 14}" style="stroke:var(--n-v33)" stroke-width="5"/>`, "thick bar: a bus board row");
+  k += T(x + 14, y + 160, "Scanner wires are drawn in their own colours.", { size: 11.5, color: "--muted" });
+  extra += k;
+})();
+
+// ---------- assemble ----------
+(function draw() {
+  let s = `<svg id="schem" viewBox="0 0 ${W} ${H}" role="img" aria-label="Wiring schematic of the Grocy Reader on the ESP32-S3-DevKitC-1">`;
+  s += `<rect x="0" y="0" width="${W}" height="${H}" style="fill:var(--surface)"/>`;
+  s += (MIRROR ? `<g transform="translate(${W} 0) scale(-1 1)">` : "<g>") + WIRES.map(wireSvg).join("") + BRIDGES.map(bridgeSvg).join("") + PARTSVG.join("") + extra + `</g></svg>`;
+  document.getElementById("diagram").innerHTML = s;
+})();
+
+document.getElementById("legend").innerHTML = Object.entries(NETS)
+  .map(([k, n]) => `<span><i class="sw" style="background:${css(k)}"></i>${n.label}</span>`).join("");
+
+// ---------- wire list ----------
+// [from, to, net, hint, wire id]
+const PARTS = [
+  { name: "3.5\" screen", wires: [
+      ["LCD_CS", "14", "spi", "", "scr-cs"], ["LCD_RS (DC)", "13", "spi", "", "scr-rs"], ["SDI (MOSI)", "12", "spi", "", "scr-sdi"],
+      ["SCK", "11", "spi", "", "scr-sck"], ["LED (backlight)", "10", "spi", "", "scr-led"],
+      ["CTP_SDA", "SDA row", "sda", "", "scr-ctpsda"], ["CTP_SCL", "SCL row", "scl", "", "scr-ctpscl"],
+      ["Link LCD_RST to CTP_RST", "on header", "v33", "", "scr-link"], ["CTP_RST", "VCC row", "v33", "", "scr-ctprst"],
+      ["GND", "GND", "gnd", "joins the ESP GND wire", "scr-gnd"], ["VCC", "5V joint", "v5", "", "scr-vcc"] ],
+    unused: "SDO (MISO), CTP_INT and SD_CS: not connected." },
+  { name: "ESP to bus board and 5V", wires: [
+      ["GND row", "GND", "gnd", "", "esp-gnd"], ["5V joint", "5Vin", "v5", "", "esp-5v"],
+      ["SDA row", "18", "sda", "", "esp-sda"], ["SCL row", "17", "scl", "", "esp-scl"],
+      ["VCC row", "3V3", "v33", "", "esp-3v3"],
+      ["470 µF capacitor", "VCC + GND rows", "v33", "stripe (minus) leg to GND", "bus-v33"] ],
+    unused: "Free on this edge: 46, 3, RST and the second 3V3 pin. Nothing on the other edge." },
+  { name: "PCF8574 board", wires: [
+      ["VCC", "VCC row", "v33", "", "pcf-vcc"], ["GND", "GND row", "gnd", "", "pcf-gnd"], ["SDA", "SDA row", "sda", "", "pcf-sda"], ["SCL", "SCL row", "scl", "", "pcf-scl"] ],
+    unused: "A0, A1, A2 jumpers to GND (address 0x20)." },
+  { name: "Keypad → PCF8574", wires: [
+      ["Row 1 (1 2 3 A)", "P3", "kp", "", "kp-R1"], ["Row 2 (4 5 6 B)", "P2", "kp", "", "kp-R2"], ["Row 3 (7 8 9 C)", "P1", "kp", "", "kp-R3"],
+      ["Row 4 (* 0 # D)", "P0", "kp", "", "kp-R4"], ["Column 1 (1 4 7 *)", "P7", "kp", "", "kp-C1"], ["Column 2 (2 5 8 0)", "P5", "kp", "", "kp-C2"],
+      ["Column 3 (3 6 9 #)", "P6", "kp", "", "kp-C3"], ["Column 4 (A B C D)", "P4", "kp", "", "kp-C4"] ],
+    unused: "Find rows and columns on your keypad with a meter. Some PCF8574 boards have an INT pin at the end of the P0-P7 row: don't use it." },
+  { name: "Knob (KY-040)", wires: [
+      ["CLK (pin 1)", "16", "knob", "", "esp-clk"], ["DT (pin 2)", "15", "knob", "", "esp-dt"], ["SW (pin 3)", "7", "knob", "", "esp-sw"],
+      ["+ (pin 4)", "VCC row", "v33", "", "knob-v"], ["GND (pin 5)", "GND row", "gnd", "", "knob-g"] ],
+    unused: "If clockwise goes the wrong way, swap pin_a and pin_b in the firmware." },
+  { name: "Buzzer", wires: [
+      ["Leg 1, through 100 Ω", "8", "sig", "", "esp-buz"], ["Leg 2", "GND row", "gnd", "", "buz-gnd"] ],
+    unused: "Either leg can go either way round." },
+  { name: "Mode LEDs (3 × WS2812B)", wires: [
+      ["DI of the − LED", "9", "led", "", "esp-led"],
+      ["DO of − to DI of X, DO of X to DI of +", "chain", "led", "", "led-d"],
+      ["5V to 5V between neighbours", "chain", "v5", "", "led-5"], ["GND to GND between neighbours", "chain", "gnd", "", "led-g"],
+      ["5V of the + LED", "1N4007 stripe", "v5", "", "esp-5v"], ["1N4007 plain end", "5V joint", "v5", "diode optional, see notes", "esp-5v"],
+      ["GND of the + LED", "GND row", "gnd", "", "led-gnd"] ],
+    unused: "DO of the + LED stays empty." },
+  { name: "Scanner and rocker", wires: [
+      ["Scanner black (pin 2, TXD)", "6", "sig", "", "scn-black"], ["Scanner yellow (pin 3, RXD), through 1 kΩ", "5", "sig", "", "scn-yellow"],
+      ["Scanner green (pin 4, GND)", "GND row", "gnd", "", "scn-green"],
+      ["Scanner red (pin 1, VCC)", "Rocker", "v33", "scanner side of the switch", "scn-red"],
+      ["Rocker, other side", "VCC row", "v33", "", "rock-1"],
+      ["Rocker scanner side, through 10 kΩ", "4", "sig", "", "esp-sense"] ],
+    unused: "Blue and white (USB) stay insulated. Black is not ground on this cable. 2-pin rocker: either pin either way. 3-pin: use the two pins that beep together when it is on." },
+];
+const isEsp = p => p in where;
+let store = {};
+try { store = JSON.parse(localStorage.getItem("grocy-wiring-ticks-devkitc") || "{}"); } catch (e) { store = {}; }
+const save = () => { try { localStorage.setItem("grocy-wiring-ticks-devkitc", JSON.stringify(store)); } catch (e) {} };
+
+const cards = document.getElementById("cards");
+cards.innerHTML = PARTS.map((part, pi) => {
+  const rows = part.wires.map((w, wi) => {
+    const [from, to, net, hint, wid] = w; const key = `${pi}-${wi}`;
+    const toHtml = `<span class="pin" style="color:${css(net)}">${isEsp(to) ? "ESP " + to : to}</span>` + (isEsp(to) ? `<span class="where">${where[to]}</span>` : "");
+    return `<tr data-key="${key}" data-w="${wid}" class="${store[key] ? "done" : ""}">
+      <td class="chk"><input type="checkbox" id="w-${key}" ${store[key] ? "checked" : ""} aria-label="${esc(from)} to ${esc(to)} connected"></td>
+      <td><label for="w-${key}">${from}</label>${hint ? `<span class="where">${hint}</span>` : ""}</td>
+      <td class="to">${toHtml}</td></tr>`;
+  }).join("");
+  return `<article class="panel card"><header><h2>${part.name}</h2><span class="count" data-count="${pi}"></span></header>
+    <table>${rows}</table>${part.unused ? `<p class="unused" style="margin:0">${part.unused}</p>` : ""}</article>`;
+}).join("");
+
+function counts() {
+  PARTS.forEach((part, pi) => {
+    const done = part.wires.filter((_, wi) => store[`${pi}-${wi}`]).length;
+    document.querySelector(`[data-count="${pi}"]`).textContent = `${done}/${part.wires.length}`;
+  });
+}
+counts();
+cards.addEventListener("change", e => {
+  const tr = e.target.closest("tr"); if (!tr) return;
+  if (e.target.checked) store[tr.dataset.key] = true; else delete store[tr.dataset.key];
+  tr.classList.toggle("done", e.target.checked); save(); counts();
+});
+document.getElementById("clear").addEventListener("click", () => {
+  store = {}; save();
+  document.querySelectorAll("#cards input").forEach(i => i.checked = false);
+  document.querySelectorAll("#cards tr").forEach(t => t.classList.remove("done"));
+  counts();
+});
+
+// ---------- tracing ----------
+const svg = document.getElementById("schem");
+const sel = document.getElementById("sel");
+const byId = Object.fromEntries(WIRES.map(w => [w.id, w]));
+let current = null;
+function focusOn(kind, id) {
+  const key = kind + ":" + id;
+  if (current === key) { kind = null; }
+  current = kind ? key : null;
+  let ids = [];
+  if (kind === "w") ids = [id];
+  if (kind === "p") ids = WIRES.filter(w => w.parts.includes(id)).map(w => w.id);
+  svg.classList.toggle("focus", !!kind);
+  svg.querySelectorAll(".w, .br").forEach(g => g.classList.toggle("on", ids.includes(g.dataset.id)));
+  svg.querySelectorAll(".part").forEach(g => {
+    const on = kind === "p" ? g.dataset.part === id : kind === "w" && byId[id].parts.includes(g.dataset.part);
+    g.classList.toggle("on", !!on);
+  });
+  document.querySelectorAll("#cards tr").forEach(tr => tr.classList.toggle("hl", ids.includes(tr.dataset.w)));
+  if (!kind) sel.textContent = "Tap a wire or a part to trace it.";
+  else if (kind === "w") sel.innerHTML = `<b>${esc(byId[id].title)}</b>`;
+  else sel.innerHTML = `<b>${esc(svg.querySelector(`[data-part="${id}"]`).getAttribute("aria-label"))}</b>: ${ids.length} wire${ids.length === 1 ? "" : "s"} highlighted, matching rows marked in the list below.`;
+}
+function pick(e) {
+  const w = e.target.closest(".w"), p = e.target.closest(".part");
+  if (p) focusOn("p", p.dataset.part); else if (w) focusOn("w", w.dataset.id); else if (current) focusOn(null);
+}
+svg.addEventListener("click", pick);
+svg.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(e); } });
+cards.addEventListener("click", e => {
+  if (e.target.matches("input")) return;
+  const tr = e.target.closest("tr[data-w]"); if (!tr || !e.target.closest("label, td:not(.chk)")) return;
+  if (e.target.closest("label")) e.preventDefault();
+  focusOn("w", tr.dataset.w);
+});
+</script>
+</body>
+</html>
