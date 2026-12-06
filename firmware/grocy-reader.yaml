@@ -229,12 +229,10 @@ globals:
   - { id: g_down,      type: bool,        initial_value: "false" } # Grocy didn't answer last time
   - { id: g_down_t,    type: uint32_t,    initial_value: "0" }
   # copies of Grocy's lists, for search that ignores accents, offline names and storage places
-  # (the product list is grocy::products in the header)
-  - { id: g_barcodes,  type: "std::vector<std::pair<std::string, int>>" }
+  # (the products and barcodes are grocy::products / grocy::barcodes in the header, kept in PSRAM)
   - { id: g_loc_ids,   type: std::vector<int> }
   - { id: g_loc_names, type: std::vector<std::string> }
   - { id: g_loc_frz,   type: std::vector<int> }
-  - { id: g_new_barcodes, type: "std::vector<std::pair<std::string, int>>" }
   - { id: g_cache_phase, type: int,       initial_value: "0" }   # 0 done · 1 places · 2 products · 3 barcodes
   - { id: g_cache_off, type: int,         initial_value: "0" }
   - { id: g_cache_t,   type: uint32_t,    initial_value: "0" }   # when the copy was last started (0 = never)
@@ -959,7 +957,7 @@ interval:
                     id(g_hit_names).clear();
                     for (size_t n : idx) {
                       id(g_hit_ids).push_back(grocy::products[n].id);
-                      id(g_hit_names).push_back(grocy::products[n].name);
+                      id(g_hit_names).push_back(grocy::products[n].str());
                     }
                     id(g_search_msg).clear();
                     id(g_dirty) = true;
@@ -1050,8 +1048,8 @@ interval:
             id(g_cache_t) = now ? now : 1;
             id(g_cache_phase) = 1;
             id(g_cache_off) = 0;
-            grocy::new_products.clear();
-            id(g_new_barcodes).clear();
+            grocy::PVec<grocy::Product>().swap(grocy::new_products);
+            grocy::PVec<grocy::Barcode>().swap(grocy::new_barcodes);
           }
           if (id(g_cache_phase) != 0) id(cache_step).execute();
 
@@ -1462,12 +1460,12 @@ script:
           if (id(g_scan_mode) == 3) { id(report_unreachable).execute(); return; }
           int pid = id(g_pid);
           if (pid == 0)
-            for (const auto &b : id(g_barcodes))
-              if (b.first == id(g_code)) { pid = b.second; break; }
+            for (const auto &b : grocy::barcodes)
+              if (b.code == id(g_code).c_str()) { pid = b.pid; break; }
           std::string name = id(g_pid) > 0 ? id(g_name) : id(g_code);
           if (pid > 0)
             for (const auto &p : grocy::products)
-              if (p.id == pid) { name = p.name; break; }
+              if (p.id == pid) { name = p.str(); break; }
           ESP_LOGW("grocy", "Grocy unreachable: staging %s offline", name.c_str());
           id(g_name) = name;
           id(g_cur_pid) = pid;
@@ -2191,7 +2189,7 @@ script:
                   JsonDocument filter;
                   if (ph == 1) { filter[0]["id"] = true; filter[0]["name"] = true; filter[0]["is_freezer"] = true; }
                   if (ph == 2) { filter[0]["id"] = true; filter[0]["name"] = true; }
-                  if (ph == 3) { filter[0]["barcode"] = true; filter[0]["product_id"] = true; }
+                  if (ph == 3) { filter[0]["id"] = true; filter[0]["barcode"] = true; filter[0]["product_id"] = true; }
                   JsonDocument doc;
                   DeserializationError err = deserializeJson(doc, body, DeserializationOption::Filter(filter));
                   const bool cut = err == DeserializationError::IncompleteInput;   // page bigger than the buffer
@@ -2212,40 +2210,51 @@ script:
                     }
                     id(g_cache_phase) = 2;
                     id(g_cache_off) = 0;
+                    grocy::cache_last_id = 0;
                     return;
                   }
                   const int page = ph == 2 ? 20 : 100;
+                  // Pages come in id order, so every id is higher than the last one. If not, Grocy
+                  // ignored limit/offset and is sending the same entries again: stop there.
+                  bool stop = false;
                   for (JsonVariant o : arr) {
+                    const int oid = as_int(o["id"]);
+                    if (oid <= grocy::cache_last_id) { stop = true; break; }
+                    if (ph == 2 ? grocy::new_products.size() >= grocy::MAX_PRODUCTS
+                                : grocy::new_barcodes.size() >= grocy::MAX_BARCODES) { stop = true; break; }
+                    grocy::cache_last_id = oid;
+                    got++;
                     if (ph == 2) {
-                      const int pid = as_int(o["id"]);
-                      if (pid <= 0 || !o["name"].is<const char*>()) continue;
-                      grocy::new_products.push_back({pid, o["name"].as<std::string>()});
+                      if (!o["name"].is<const char*>()) continue;
+                      grocy::new_products.push_back({oid, grocy::PString(o["name"].as<const char*>())});
                     } else {
                       const int pid = as_int(o["product_id"]);
                       if (pid <= 0 || !o["barcode"].is<const char*>()) continue;
-                      id(g_new_barcodes).push_back({o["barcode"].as<std::string>(), pid});
+                      grocy::new_barcodes.push_back({grocy::PString(o["barcode"].as<const char*>()), pid});
                     }
-                    got++;
                   }
-                  if (cut && got == 0) {
+                  if (stop)
+                    ESP_LOGW("grocy", "Copying Grocy's lists: stopped at %u entries (step %d)", (unsigned) id(g_cache_off) + got, ph);
+                  if (cut && got == 0 && !stop) {
                     ESP_LOGW("grocy", "Copying Grocy's lists: one entry is bigger than the buffer, giving up");
                     id(g_cache_phase) = 0;
                     return;
                   }
                   id(g_cache_off) += got;
-                  if (!cut && (int) arr.size() < page) {    // last page
+                  if (stop || (!cut && (int) arr.size() < page)) {    // last page
                     if (ph == 2) {
                       id(g_cache_phase) = 3;
                       id(g_cache_off) = 0;
+                      grocy::cache_last_id = 0;
                     } else {
                       grocy::sort_products(grocy::new_products);
                       grocy::products.swap(grocy::new_products);
-                      id(g_barcodes).swap(id(g_new_barcodes));
-                      grocy::new_products.clear();
-                      id(g_new_barcodes).clear();
+                      grocy::barcodes.swap(grocy::new_barcodes);
+                      grocy::PVec<grocy::Product>().swap(grocy::new_products);
+                      grocy::PVec<grocy::Barcode>().swap(grocy::new_barcodes);
                       id(g_cache_phase) = 0;
                       ESP_LOGI("grocy", "Copied from Grocy: %u products, %u barcodes, %u storage places",
-                               (unsigned) grocy::products.size(), (unsigned) id(g_barcodes).size(),
+                               (unsigned) grocy::products.size(), (unsigned) grocy::barcodes.size(),
                                (unsigned) id(g_loc_ids).size());
                     }
                   }

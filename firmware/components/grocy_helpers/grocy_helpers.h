@@ -9,6 +9,9 @@
 #include <map>
 #include <string>
 #include <vector>
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#endif
 
 namespace grocy {
 
@@ -188,10 +191,46 @@ inline std::string fold(const std::string &s) {
   return out;
 }
 
+// Allocator for the big lists (products, barcodes): puts them in PSRAM. Plain new/malloc only
+// uses the ESP32's internal RAM, which a few thousand names fill up (and then the unit resets).
+template <class T> struct PsramAlloc {
+  using value_type = T;
+  PsramAlloc() = default;
+  template <class U> PsramAlloc(const PsramAlloc<U> &) {}
+  T *allocate(size_t n) {
+#ifdef ESP_PLATFORM
+    void *p = heap_caps_malloc(n * sizeof(T), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p == nullptr) p = malloc(n * sizeof(T));
+#else
+    void *p = malloc(n * sizeof(T));
+#endif
+    if (p == nullptr) abort();
+    return static_cast<T *>(p);
+  }
+  void deallocate(T *p, size_t) { free(p); }
+  template <class U> bool operator==(const PsramAlloc<U> &) const { return true; }
+  template <class U> bool operator!=(const PsramAlloc<U> &) const { return false; }
+};
+using PString = std::basic_string<char, std::char_traits<char>, PsramAlloc<char>>;
+template <class T> using PVec = std::vector<T, PsramAlloc<T>>;
+
+inline std::string fold(const PString &s) { return fold(std::string(s.data(), s.size())); }
+
 struct Product {
   int id;
-  std::string name;
+  PString name;
+  std::string str() const { return std::string(name.data(), name.size()); }
 };
+
+struct Barcode {
+  PString code;
+  int pid;
+};
+
+// Upper limits for the copies, far above any household's lists; they only stop a Grocy that
+// misbehaves from filling the memory.
+constexpr size_t MAX_PRODUCTS = 10000;
+constexpr size_t MAX_BARCODES = 20000;
 
 // How well a product name matches what was typed: -1 no match, 0 the name starts with it,
 // 1 a word in the name starts with it, 2 it's somewhere in the middle. Every word typed has
@@ -224,7 +263,7 @@ inline int match_rank(const std::string &name, const std::string &query) {
 
 // Up to max products matching the query, best first, A-Z within each rank (the list is kept
 // sorted A-Z). Returns positions in the list.
-inline std::vector<size_t> find_products(const std::vector<Product> &list, const std::string &query,
+inline std::vector<size_t> find_products(const PVec<Product> &list, const std::string &query,
                                          size_t max) {
   const std::string q = fold(query);
   std::vector<size_t> best[3];
@@ -240,7 +279,7 @@ inline std::vector<size_t> find_products(const std::vector<Product> &list, const
 }
 
 // A-Z, ignoring case and accents
-inline void sort_products(std::vector<Product> &list) {
+inline void sort_products(PVec<Product> &list) {
   std::sort(list.begin(), list.end(),
             [](const Product &a, const Product &b) { return fold(a.name) < fold(b.name); });
 }
@@ -321,8 +360,11 @@ inline std::vector<Save> unpack_saves(const std::string &txt) {
 // declared before this header is included and so can't use its types.
 inline Save save_now;                      // the save being sent
 inline std::vector<Save> queue;            // saves waiting for Grocy, oldest first
-inline std::vector<Product> products;      // copy of Grocy's active products, A-Z
-inline std::vector<Product> new_products;  // the next copy, while it loads
+inline PVec<Product> products;             // copy of Grocy's active products, A-Z
+inline PVec<Product> new_products;         // the next copy, while it loads
+inline PVec<Barcode> barcodes;             // copy of Grocy's barcodes
+inline PVec<Barcode> new_barcodes;         // the next copy, while it loads
+inline int cache_last_id = 0;              // highest id in the copy so far (pages come in id order)
 
 }  // namespace grocy
 
