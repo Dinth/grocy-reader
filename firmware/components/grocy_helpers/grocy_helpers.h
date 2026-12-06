@@ -214,13 +214,17 @@ template <class T> struct PsramAlloc {
 using PString = std::basic_string<char, std::char_traits<char>, PsramAlloc<char>>;
 template <class T> using PVec = std::vector<T, PsramAlloc<T>>;
 
-inline std::string fold(const PString &s) { return fold(std::string(s.data(), s.size())); }
-
 struct Product {
   int id;
   PString name;
+  PString key;   // fold(name), worked out once: sorting and searching use it
   std::string str() const { return std::string(name.data(), name.size()); }
 };
+
+inline Product make_product(int id, const char *name) {
+  const std::string k = fold(name);
+  return Product{id, PString(name), PString(k.data(), k.size())};
+}
 
 struct Barcode {
   PString code;
@@ -235,7 +239,7 @@ constexpr size_t MAX_BARCODES = 20000;
 // How well a product name matches what was typed: -1 no match, 0 the name starts with it,
 // 1 a word in the name starts with it, 2 it's somewhere in the middle. Every word typed has
 // to be in the name, in any order. Both arguments already folded.
-inline int match_rank(const std::string &name, const std::string &query) {
+template <class S> inline int match_rank(const S &name, const std::string &query) {
   int rank = -1;
   size_t i = 0;
   bool first = true;
@@ -245,11 +249,11 @@ inline int match_rank(const std::string &name, const std::string &query) {
     if (j == std::string::npos) j = query.size();
     if (j > i) {
       const std::string w = query.substr(i, j - i);
-      size_t p = name.find(w);
-      if (p == std::string::npos) return -1;
+      size_t p = name.find(w.data(), 0, w.size());
+      if (p == S::npos) return -1;
       if (first) {
         rank = 2;
-        for (; p != std::string::npos; p = name.find(w, p + 1)) {
+        for (; p != S::npos; p = name.find(w.data(), p + 1, w.size())) {
           if (p == 0) { rank = 0; break; }
           if (name[p - 1] == ' ' || name[p - 1] == '-' || name[p - 1] == '(') rank = 1;
         }
@@ -268,7 +272,7 @@ inline std::vector<size_t> find_products(const PVec<Product> &list, const std::s
   const std::string q = fold(query);
   std::vector<size_t> best[3];
   for (size_t n = 0; n < list.size(); n++) {
-    const int r = match_rank(fold(list[n].name), q);
+    const int r = match_rank(list[n].key, q);
     if (r >= 0 && best[r].size() < max) best[r].push_back(n);
   }
   std::vector<size_t> out;
@@ -281,7 +285,7 @@ inline std::vector<size_t> find_products(const PVec<Product> &list, const std::s
 // A-Z, ignoring case and accents
 inline void sort_products(PVec<Product> &list) {
   std::sort(list.begin(), list.end(),
-            [](const Product &a, const Product &b) { return fold(a.name) < fold(b.name); });
+            [](const Product &a, const Product &b) { return a.key < b.key; });
 }
 
 // ── A save on its way to Grocy (kept in a queue while Grocy can't be reached) ──

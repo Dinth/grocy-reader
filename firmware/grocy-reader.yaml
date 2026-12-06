@@ -1033,6 +1033,8 @@ interval:
           const uint32_t now = millis();
           if (now - id(g_last_act) < 4000) return;
           if (id(g_down) && now - id(g_down_t) < 30000) return;     // Grocy was down: try every 30 s
+          // the last request hasn't come back yet
+          if (id(flush).is_running() || id(overview).is_running() || id(cache_step).is_running()) return;
           // 1. saves that are waiting for Grocy
           if (!grocy::queue.empty()) {
             id(g_down) = false;
@@ -2228,7 +2230,7 @@ script:
                     got++;
                     if (ph == 2) {
                       if (!o["name"].is<const char*>()) continue;
-                      grocy::new_products.push_back({oid, grocy::PString(o["name"].as<const char*>())});
+                      grocy::new_products.push_back(grocy::make_product(oid, o["name"].as<const char*>()));
                     } else {
                       const int pid = as_int(o["product_id"]);
                       if (pid <= 0 || !o["barcode"].is<const char*>()) continue;
