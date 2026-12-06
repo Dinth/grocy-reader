@@ -1111,7 +1111,7 @@ interval:
           { static const char *const T[] = {"open", "to GND", "to 3V3", "odd"};
             ESP_LOGI("diag", "Knob push pin 7 now: %s", id(g_knob_wire) >= 0 ? T[id(g_knob_wire)] : "not read yet"); }
           ESP_LOGI("diag", "Scanner mode setting (read at setup): %s 0x%02X (target 0x%02X, %s)",
-                   id(g_cfg_mode) < 0 ? "not read yet," : "", id(g_cfg_mode) & 0xFF, id(scanner_mode_byte), id(scanner_mode_sel).state.c_str());
+                   id(g_cfg_mode) < 0 ? "not read yet," : "", id(g_cfg_mode) & 0xFF, id(scanner_mode_byte), id(scanner_mode_sel).current_option().c_str());
           ESP_LOGI("diag", "Scanner TX line (pin 6): %s", gpio_get_level(GPIO_NUM_6) ? "high (scanner powered)" : "low (scanner off or not connected)");
           ESP_LOGI("diag", "Backlight: %s", id(backlight).current_values.is_on() ? "on" : "off");
           ESP_LOGI("diag", "ESP chip temperature: %.1f C (fine up to about 70 C)", id(dbg_temp).state);
