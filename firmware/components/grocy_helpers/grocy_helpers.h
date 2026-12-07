@@ -5,11 +5,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <map>
 #include <string>
 #include <vector>
 #ifdef ESP_PLATFORM
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #endif
 
@@ -218,13 +220,16 @@ struct Product {
   int id;
   PString name;
   PString key;   // fold(name), worked out once: sorting and searching use it
+  // The only way to make one, so the key can't be left out (a firmware file older than this
+  // header fails to build rather than leaving search without keys).
+  Product(int id_, const char *name_) : id(id_), name(name_) {
+    const std::string k = fold(name_);
+    key.assign(k.data(), k.size());
+  }
   std::string str() const { return std::string(name.data(), name.size()); }
 };
 
-inline Product make_product(int id, const char *name) {
-  const std::string k = fold(name);
-  return Product{id, PString(name), PString(k.data(), k.size())};
-}
+inline Product make_product(int id, const char *name) { return Product(id, name); }
 
 struct Barcode {
   PString code;
@@ -300,7 +305,15 @@ struct Save {
   float price = -1;       // < 0 = not set
   std::string bbd;        // best before, "" = product default
   int loc = 0;            // location id, 0 = product default
+  uint32_t seq = 0;       // number given when it was queued, to find it again
 };
+
+// Grocy's answer to a save that isn't 2xx: true if sending it again can't help (Grocy turned
+// the save itself down, e.g. "not enough in stock"), false if it may work later (server or
+// proxy fault, timeout, rate limit, API key refused).
+inline bool refused_for_good(int status) {
+  return status >= 400 && status < 500 && status != 401 && status != 403 && status != 408 && status != 429;
+}
 
 // "+2 Milk", "-1 Milk", "spoiled 1 Milk", "opened 1 Milk", "Milk: count 5"
 inline std::string describe(const Save &s) {
@@ -313,16 +326,21 @@ inline std::string describe(const Save &s) {
   }
 }
 
-// The queue as text, so it can be kept through deep sleep: fields split by 0x1F, saves by 0x1E.
-// Names are cut to 40 bytes. Saves that don't fit in max bytes are left out (the newest ones).
+// The queue as text, so it can be kept in RTC memory: fields split by 0x1F, saves by 0x1E.
+// Names are cut to 40 bytes; the barcode is only kept when there's no product id to go by.
+inline std::string pack_save(const Save &s) {
+  std::string name = s.name;
+  while (name.size() > 40) pop_utf8(name);
+  char b[64];
+  snprintf(b, sizeof b, "%d\x1F%d\x1F%g\x1F%g\x1F%d\x1F", s.action, s.pid, s.qty, s.price, s.loc);
+  return std::string(b) + (s.pid > 0 ? std::string() : s.code) + "\x1F" + s.bbd + "\x1F" + name + "\x1E";
+}
+
+// Saves that don't fit in max bytes are left out (the newest ones).
 inline std::string pack_saves(const std::vector<Save> &q, size_t max) {
   std::string out;
   for (const Save &s : q) {
-    std::string name = s.name;
-    while (name.size() > 40) pop_utf8(name);
-    char b[64];
-    snprintf(b, sizeof b, "%d\x1F%d\x1F%g\x1F%g\x1F%d\x1F", s.action, s.pid, s.qty, s.price, s.loc);
-    std::string rec = std::string(b) + s.code + "\x1F" + s.bbd + "\x1F" + name + "\x1E";
+    const std::string rec = pack_save(s);
     if (out.size() + rec.size() > max) break;
     out += rec;
   }
@@ -353,17 +371,90 @@ inline std::vector<Save> unpack_saves(const std::string &txt) {
       s.code = f[5];
       s.bbd = f[6];
       s.name = f[7];
-      if (s.action >= CONSUME && s.action <= INVENTORY && (s.pid > 0 || !s.code.empty())) q.push_back(s);
+      if (s.action >= CONSUME && s.action <= INVENTORY && (s.pid > 0 || !s.code.empty())) {
+        s.seq = static_cast<uint32_t>(q.size() + 1);
+        q.push_back(s);
+      }
     }
     i = e + 1;
   }
   return q;
 }
 
+// Saves waiting for Grocy are copied to RTC memory each time the list changes. That memory
+// survives deep sleep (the rocker), a restart and a crash, but not a power cut.
+constexpr size_t MAX_QUEUE = 30;           // most saves that can wait
+constexpr size_t RTC_QUEUE_BYTES = 3060;   // room for 30 saves with 40-byte names
+constexpr uint32_t RTC_QUEUE_MAGIC = 0x47525132;   // "GRQ2"
+struct RtcQueue {
+  uint32_t magic;                          // RTC_QUEUE_MAGIC when data holds saves
+  uint32_t len;
+  uint32_t sum;                            // checksum of data, to spot a stale or garbled copy
+  char data[RTC_QUEUE_BYTES];
+};
+#ifdef ESP_PLATFORM
+static RTC_NOINIT_ATTR RtcQueue rtc_queue;  // not cleared at start-up
+#else
+static RtcQueue rtc_queue;                  // (tests on a PC)
+#endif
+
+inline uint32_t checksum(const char *p, size_t n) {   // FNV-1a
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < n; i++) { h ^= (uint8_t) p[i]; h *= 16777619u; }
+  return h;
+}
+
 // Runtime state used by grocy-reader.yaml. Kept here rather than as ESPHome globals, which are
 // declared before this header is included and so can't use its types.
-inline Save save_now;                      // the save being sent
+inline Save save_now;                      // the save just made (what enqueue keeps)
 inline std::vector<Save> queue;            // saves waiting for Grocy, oldest first
+inline uint32_t next_seq = 1000;           // for Save::seq (the ones restored at start-up are 1, 2, ...)
+inline Save sending;                       // the save on its way to Grocy (one at a time)
+inline bool sending_from_queue = false;    // ... and whether it came from the queue
+
+// Copy the queue to RTC memory.
+inline void store_queue() {
+  RtcQueue &r = rtc_queue;
+  const std::string t = pack_saves(queue, sizeof(r.data));
+  r.magic = 0;                             // not valid while it's being written
+  memcpy(r.data, t.data(), t.size());
+  r.len = (uint32_t) t.size();
+  r.sum = checksum(r.data, r.len);
+  r.magic = queue.empty() ? 0 : RTC_QUEUE_MAGIC;
+}
+
+// At start-up: take back the saves that were waiting. Returns how many.
+inline size_t restore_queue() {
+  RtcQueue &r = rtc_queue;
+  if (r.magic == RTC_QUEUE_MAGIC && r.len <= sizeof(r.data) && r.sum == checksum(r.data, r.len))
+    queue = unpack_saves(std::string(r.data, r.len));
+  else
+    queue.clear();
+  store_queue();                           // clears a garbled copy
+  return queue.size();
+}
+
+// Whether one more save can wait: at most MAX_QUEUE, and all of them must fit in RTC memory.
+inline bool queue_has_room(const Save &s) {
+  if (queue.size() >= MAX_QUEUE) return false;
+  size_t n = pack_save(s).size();
+  for (const Save &q : queue) n += pack_save(q).size();
+  return n <= RTC_QUEUE_BYTES;
+}
+
+// Add a save to the end of the queue, numbered.
+inline void queue_save(Save s) {
+  s.seq = ++next_seq;
+  queue.push_back(s);
+  store_queue();
+}
+
+// Take the save with this number out of the queue; false if it isn't there any more.
+inline bool unqueue(uint32_t seq) {
+  for (auto it = queue.begin(); it != queue.end(); ++it)
+    if (it->seq == seq) { queue.erase(it); store_queue(); return true; }
+  return false;
+}
 inline PVec<Product> products;             // copy of Grocy's active products, A-Z
 inline PVec<Product> new_products;         // the next copy, while it loads
 inline PVec<Barcode> barcodes;             // copy of Grocy's barcodes
@@ -372,17 +463,3 @@ inline int cache_last_id = 0;              // highest id in the copy so far (pag
 
 }  // namespace grocy
 
-#ifdef ESP_PLATFORM
-#include "esp_attr.h"
-// Saves waiting for Grocy, kept through deep sleep (the rocker) in RTC memory.
-// Lost if the power is cut.
-namespace grocy {
-struct RtcQueue {
-  uint32_t magic;
-  uint32_t len;
-  char data[2040];
-};
-static RTC_NOINIT_ATTR RtcQueue rtc_queue;
-static const uint32_t RTC_QUEUE_MAGIC = 0x47524F51;   // "GROQ"
-}  // namespace grocy
-#endif

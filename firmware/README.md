@@ -18,6 +18,7 @@ GitHub, so every build uses the latest version. Save it as `grocy-reader.yaml`:
 substitutions:
   name: grocy-reader
   helpers_refresh: 0s            # fetch the helper code at every build too, so it matches
+  helpers_ref: main              # version of the helper code: keep it the same as ref: below
   # anything else from the substitutions at the top of the firmware, e.g.
   # currency: "€"
 
@@ -36,7 +37,9 @@ Your own settings go in this file: it's merged over the firmware, so a key here 
 fetches the firmware when it validates or builds, and the helper code with it (also from GitHub).
 It doesn't flash by itself: press Install in ESPHome when you want the new version on the unit.
 
-To pin a known-good version instead of following `main`, set `ref:` to a tag or commit.
+To pin a known-good version instead of following `main`, set `ref:` to a tag or commit, and
+`helpers_ref:` under `substitutions:` to the same one. The helper code is fetched separately, so
+leaving it on `main` mixes versions; when they don't fit together the build fails.
 
 Or copy `grocy-reader.yaml` into your ESPHome config directory and edit it there.
 

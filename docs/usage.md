@@ -66,7 +66,8 @@ the barcode has been out of view for 3 seconds (`dedupe_ms`).
 Saved the wrong thing, in the wrong mode or the wrong amount? With nothing on screen press `D`. The
 screen asks "Undo -1 Milk?"; press `#` (or push the knob) within 6 seconds to undo it. Any other
 key or a scan leaves it alone. Grocy reverses the whole save, so stock, dates and prices are as
-they were. Only the last save can be undone.
+they were. Only the last save can be undone. A save still waiting for Grocy is simply dropped; if
+it's being sent at that moment, the screen says "Undoing..." until Grocy has answered.
 
 ## Stock check
 
@@ -89,11 +90,18 @@ in Grocy. It refreshes every 5 minutes and shortly after each save. How many day
 
 The unit keeps working. A scan is still shown and saved, using the product name from a copy of
 Grocy's product list it keeps (refreshed every 30 minutes). Saves wait in memory and the top
-right corner shows "3 waiting". Every 30 seconds, while nobody's using the unit, it tries again
-and sends them in order. If Grocy then refuses one (not enough in stock, say), it's dropped and
-the reason is shown.
+right corner shows "3 waiting". Every 30 seconds it tries again. Once Grocy answers, the waiting
+saves go out one by one, in order, even while you carry on scanning. New saves join the end of the
+list until it's empty ("Sending soon"), so everything reaches Grocy in the order you scanned it.
+If Grocy refuses one (not enough in stock, say), it's dropped and the reason is shown, once
+you've stopped using the unit for a few seconds.
 
-Waiting saves survive the rocker being switched off, but not a power cut. Stock check needs
+The same happens when Grocy answers with an error that isn't about the save itself: a server
+error, a reverse proxy saying Grocy is down (502, 503), a timeout, or the API key being refused.
+Those saves wait too, and are sent once Grocy accepts them.
+
+Up to 30 saves can wait (fewer if they have very long names or barcodes). Waiting saves survive
+the rocker being switched off, a restart or a crash, but not a power cut. Stock check needs
 Grocy, so it says "Grocy unreachable".
 
 ## No barcode?
@@ -117,6 +125,11 @@ found by asking Grocy instead.
 
 The rocker on top switches off the scanner. Two seconds later the screen and lights go off and the
 ESP goes into deep sleep. Switch it back on and it's ready again in a couple of seconds.
+
+Nothing is lost by switching off straight after a scan. A save that's on its way to Grocy is
+finished first. An item still on screen that would have saved itself is kept with the waiting
+saves and sent after the next start. An item you were still changing (you'd pressed a key) is
+dropped, as if you'd cancelled it.
 
 It has to be on to update the firmware over Wi-Fi or to read its logs.
 

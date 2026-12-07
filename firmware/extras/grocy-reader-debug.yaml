@@ -63,6 +63,7 @@ substitutions:
   enc_steps_per_click: "1" # set to 2 if one click moves two steps
   screen_rotation: "90"    # set to 270 if the picture is upside down
   helpers_refresh: "1d"    # how often to re-fetch the helper code from GitHub (0s = every build)
+  helpers_ref: main        # version of the helper code; if you pin the firmware (ref:), pin this to the same
 
 esphome:
   name: ${name}
@@ -77,13 +78,9 @@ esphome:
         - lambda: |-
             id(g_ready) = true;
             ESP_LOGI("grocy", "MAC address: %s", get_mac_address_pretty().c_str());
-            // saves that were waiting for Grocy when the rocker went off
-            auto &r = grocy::rtc_queue;
-            if (r.magic == grocy::RTC_QUEUE_MAGIC && r.len <= sizeof(r.data)) {
-              grocy::queue = grocy::unpack_saves(std::string(r.data, r.len));
-              if (!grocy::queue.empty()) ESP_LOGI("grocy", "%u save(s) still waiting for Grocy", (unsigned) grocy::queue.size());
-            }
-            r.magic = 0;
+            // saves still waiting for Grocy before the rocker went off, a restart or a crash
+            const size_t waiting = grocy::restore_queue();
+            if (waiting) ESP_LOGI("grocy", "%u save(s) still waiting for Grocy", (unsigned) waiting);
         - light.turn_on:
             id: mode_leds
             effect: "Mode"
@@ -101,7 +98,7 @@ external_components:
   - source:
       type: git
       url: https://github.com/Dinth/grocy-reader
-      ref: main
+      ref: ${helpers_ref}
       path: firmware/components
     components: [grocy_helpers]
     refresh: ${helpers_refresh}
@@ -227,15 +224,20 @@ globals:
   - { id: g_stage_t,   type: uint32_t,    initial_value: "0" }
   # housekeeping
   - { id: g_last_time, type: uint32_t,    initial_value: "0" }
-  # undo, and saves waiting for Grocy (the save being sent and the queue are grocy::save_now and
-  # grocy::queue in the header: ESPHome globals can't have the header's types)
+  # undo, and saves waiting for Grocy (the queue and the save being sent are grocy::queue and
+  # grocy::sending in the header: ESPHome globals can't have the header's types)
   - { id: g_last_tx,   type: std::string }                        # Grocy transaction id of the last save
   - { id: g_last_desc, type: std::string }                        # "+1 Milk"
   - { id: g_last_queued, type: bool,      initial_value: "false" } # the last save is still in the queue
   - { id: g_undo_until, type: uint32_t,   initial_value: "0" }   # "Undo ...? # = yes" showing until then
-  - { id: g_flushing,  type: bool,        initial_value: "false" } # the save being sent came from the queue
   - { id: g_down,      type: bool,        initial_value: "false" } # Grocy didn't answer last time
   - { id: g_down_t,    type: uint32_t,    initial_value: "0" }
+  - { id: g_undo_seq,  type: uint32_t,    initial_value: "0" }   # Undo is waiting for Grocy's answer to this queued save
+  - { id: g_undo_tx,   type: std::string }                        #   Grocy transaction id to undo
+  - { id: g_undo_desc, type: std::string }                        #   "+1 Milk"
+  - { id: g_bg_msg,    type: std::string }                        # waiting save(s) Grocy refused while the unit was in use
+  - { id: g_bg_n,      type: int,         initial_value: "0" }   #   how many
+  - { id: g_going_off, type: bool,        initial_value: "false" } # rocker off: about to sleep
   # copies of Grocy's lists, for search that ignores accents, offline names and storage places
   # (the products and barcodes are grocy::products / grocy::barcodes in the header, kept in PSRAM)
   - { id: g_loc_ids,   type: std::vector<int> }
@@ -484,6 +486,7 @@ binary_sensor:
       - script.execute: wake
     on_press:
       - script.stop: power_off
+      - lambda: 'id(g_going_off) = false;'
       - light.turn_on: { id: mode_leds, effect: "Mode" }
       - script.execute: wake
       - script.execute: scanner_auto_setup
@@ -1150,6 +1153,17 @@ interval:
             if (id(g_state) == 0) id(g_status).clear();
             id(g_dirty) = true;
           }
+          // a waiting save Grocy turned down while the unit was in use: say so once it's free
+          if (!id(g_bg_msg).empty() && id(g_state) == 0 && id(g_undo_until) == 0 && now - id(g_last_act) > 4000) {
+            id(g_status) = id(g_bg_msg);
+            id(g_bg_msg).clear();
+            id(g_bg_n) = 0;
+            id(g_last_time) = now;
+            id(beep).execute("err:d=8,o=5,b=180:c,p,c,p,c");
+            id(g_flash_ok) = false;
+            id(g_flash_until) = now + 1500;
+            id(g_dirty) = true;
+          }
           // the idle overview takes over 15 s after the last result
           const bool dash = id(g_state) == 0 && id(g_ov_ok) && id(g_undo_until) == 0 &&
                             now - id(g_last_time) > 15000UL && now - id(g_idle_t) > 15000UL;
@@ -1165,23 +1179,27 @@ interval:
             id(g_dirty) = true;
           }
 
-  # Talking to Grocy in the background, one request at a time, only while nothing is on screen
-  # and nobody has touched the unit for a few seconds (each request freezes it briefly).
+  # Talking to Grocy in the background, one request at a time. Waiting saves go out whenever Grocy
+  # answers; the rest only while nothing is on screen and nobody has touched the unit for a few
+  # seconds (reading a long answer freezes it briefly).
   - interval: 1s
     then:
       - lambda: |-
-          if (id(g_state) != 0 || !id(g_ready) || !wifi::global_wifi_component->is_connected()) return;
+          if (!id(g_ready) || id(g_going_off) || !wifi::global_wifi_component->is_connected()) return;
           const uint32_t now = millis();
-          if (now - id(g_last_act) < 4000) return;
           if (id(g_down) && now - id(g_down_t) < 30000) return;     // Grocy was down: try every 30 s
           // the last request hasn't come back yet
-          if (id(flush).is_running() || id(overview).is_running() || id(cache_step).is_running()) return;
-          // 1. saves that are waiting for Grocy
+          if (id(transact).is_running() || id(lookup).is_running() || id(undo).is_running() ||
+              id(name_search).is_running() || id(stock_entries).is_running() ||
+              id(overview).is_running() || id(cache_step).is_running()) return;
+          // 1. saves that are waiting for Grocy, also while the unit is in use, so the list empties
+          //    once Grocy is back (new saves wait behind them, to keep the order)
           if (!grocy::queue.empty()) {
             id(g_down) = false;
             id(flush).execute();
             return;
           }
+          if (id(g_state) != 0 || now - id(g_last_act) < 4000) return;
           // 2. the idle overview: every 5 minutes, and soon after a change (needs the clock for "in 2 days")
           if (id(sntp_clock).now().is_valid() &&
               (id(g_ov_t) == 0 || now - id(g_ov_t) > 300000UL || (id(g_ov_due) && now - id(g_ov_t) > 10000UL))) {
@@ -1470,11 +1488,21 @@ script:
   - id: next_pending
     then:
       - lambda: |-
-          if (id(g_state) == 0 && !id(g_pending).empty()) {
-            std::string c = id(g_pending);
-            id(g_pending).clear();
-            id(begin_scan).execute(c);
-          }
+          if (id(g_state) != 0 || id(g_pending).empty()) return;
+          const std::string c = id(g_pending);
+          id(g_pending).clear();
+          if (!id(g_going_off)) { id(begin_scan).execute(c); return; }
+          // the unit is going to sleep: keep the scan as a save by barcode (1, in the current mode)
+          if (id(g_mode) == 3) return;                 // a stock check saves nothing by itself
+          grocy::Save s;
+          s.action = id(g_mode);
+          s.code = c;
+          s.name = c;
+          for (const auto &b : grocy::barcodes) if (b.code == c.c_str()) { s.pid = b.pid; break; }
+          if (s.pid > 0) for (const auto &p : grocy::products) if (p.id == s.pid) { s.name = p.str(); break; }
+          if (!grocy::queue_has_room(s)) { ESP_LOGW("grocy", "No room to keep scan %s", c.c_str()); return; }
+          grocy::queue_save(s);
+          ESP_LOGI("grocy", "Kept scan %s for later (%u waiting)", c.c_str(), (unsigned) grocy::queue.size());
 
   # 1) look the barcode up: product name, stock, unit, default best-before
   - id: lookup
@@ -1535,8 +1563,17 @@ script:
                     id(g_known) = true;
                     id(stage_item).execute();
                   } else {
-                    // Grocy answers 400 for a barcode it doesn't know; anything else is a real fault
                     const int sc = response->status_code;
+                    if (sc <= 0 || sc >= 500 || sc == 408 || sc == 429) {
+                      // no connection, or Grocy (or a proxy in front of it) can't answer right now:
+                      // same as unreachable
+                      ESP_LOGW("grocy", "Grocy answered %d to the lookup: going on without it", sc);
+                      id(g_down) = true;
+                      id(g_down_t) = millis();
+                      id(lookup_offline).execute();
+                      return;
+                    }
+                    // Grocy answers 400 for a barcode it doesn't know; anything else is a real fault
                     if (sc == 400 || sc == 404) {
                       id(g_name) = "Unknown barcode";
                       id(g_status) = id(g_code);
@@ -1954,29 +1991,38 @@ script:
             }
           }
           grocy::save_now = s;
-          id(g_flushing) = false;
           id(g_state) = 3;
           id(g_dirty) = true;
-          const bool offline = !wifi::global_wifi_component->is_connected() || !grocy::queue.empty() ||
-                               (id(g_down) && millis() - id(g_down_t) < 20000);
-          if (offline) id(enqueue).execute();
-          else id(transact).execute();
+          // Saves go to Grocy one at a time, oldest first: while others wait, this one waits too
+          const bool offline = id(g_going_off) || !wifi::global_wifi_component->is_connected() || !grocy::queue.empty() ||
+                               id(transact).is_running() || (id(g_down) && millis() - id(g_down_t) < 20000);
+          if (offline) {
+            id(enqueue).execute();
+          } else {
+            grocy::sending = s;
+            grocy::sending_from_queue = false;
+            id(transact).execute();
+          }
 
   # Keep the save (grocy::save_now) for later
   - id: enqueue
     then:
       - lambda: |-
           const grocy::Save &s = grocy::save_now;
-          if (grocy::queue.size() >= 30) {
-            id(g_status) = "30 saves waiting already: not kept";
+          if (!grocy::queue_has_room(s)) {
+            id(g_status) = grocy::queue.size() >= grocy::MAX_QUEUE
+                ? std::to_string(grocy::MAX_QUEUE) + " saves waiting already: not kept"
+                : std::string("No room for more waiting saves: not kept");
             id(beep).execute("err:d=8,o=5,b=180:c,p,c,p,c");
             id(g_flash_ok) = false;
           } else {
-            grocy::queue.push_back(s);
+            grocy::queue_save(s);
             id(g_last_queued) = true;
             id(g_last_tx).clear();
             id(g_last_desc) = grocy::describe(s);
-            id(g_status) = "Kept for later: " + id(g_last_desc);
+            // Grocy answering, with older saves still going out: this one follows them shortly
+            const bool up = wifi::global_wifi_component->is_connected() && !id(g_down);
+            id(g_status) = (up ? "Sending soon: " : "Kept for later: ") + id(g_last_desc);
             id(beep).execute("q:d=16,o=5,b=200:g,e");
             id(g_flash_ok) = true;
             ESP_LOGI("grocy", "Queued %s (%u waiting)", id(g_last_desc).c_str(), (unsigned) grocy::queue.size());
@@ -1988,25 +2034,24 @@ script:
           id(wake).execute();
           id(next_pending).execute();
 
-  # Send the waiting saves, oldest first, until one fails to reach Grocy
+  # Send the oldest waiting save. One at a time: it leaves the queue once Grocy has answered for
+  # it, and the 1 s interval sends the next one after that.
   - id: flush
     then:
       - lambda: |-
-          for (int n = 0; n < 40 && !grocy::queue.empty() && !id(g_down) && id(g_state) == 0; n++) {
-            grocy::save_now = grocy::queue.front();
-            id(g_flushing) = true;
-            id(transact).execute();
-          }
-          id(g_flushing) = false;
+          if (grocy::queue.empty() || id(transact).is_running() || id(g_down) || id(g_going_off)) return;
+          grocy::sending = grocy::queue.front();
+          grocy::sending_from_queue = true;
+          id(transact).execute();
 
-  # 2) send grocy::save_now: consume, spoiled, purchase, open or a stock correction
+  # 2) send grocy::sending: consume, spoiled, purchase, open or a stock correction.
+  #    Only one at a time (commit and flush check is_running before they start it).
   - id: transact
-    mode: queued
-    max_runs: 5
+    mode: single
     then:
       - http_request.post:
           url: !lambda |-
-            const grocy::Save &s = grocy::save_now;
+            const grocy::Save &s = grocy::sending;
             static const char *const EP[] = {"/consume", "/consume", "/add", "/open", "/inventory"};
             const std::string base = s.pid > 0
                 ? std::string("${grocy_url}/api/stock/products/") + std::to_string(s.pid)
@@ -2017,7 +2062,7 @@ script:
             Content-Type: application/json
             Accept: application/json
           json: |-
-            const grocy::Save &s = grocy::save_now;
+            const grocy::Save &s = grocy::sending;
             switch (s.action) {
               case grocy::PURCHASE:
                 root["amount"] = s.qty;
@@ -2042,8 +2087,12 @@ script:
           on_response:
             then:
               - lambda: |-
-                  const grocy::Save s = grocy::save_now;
-                  const bool fl = id(g_flushing);
+                  const grocy::Save s = grocy::sending;
+                  const bool fl = grocy::sending_from_queue;
+                  const bool undoing = fl && s.seq == id(g_undo_seq);   // Undo is waiting for this answer
+                  // a waiting save that goes out while someone is using the unit goes quietly (the
+                  // answer would cover what's on screen); a refusal is shown once the unit is free
+                  const bool show = !fl || (id(g_state) == 0 && millis() - id(g_last_act) > 4000);
                   const int sc = response->status_code;
                   id(g_down) = false;
                   if (sc >= 200 && sc < 300) {
@@ -2059,8 +2108,26 @@ script:
                     }
                     if (tx.empty()) ESP_LOGW("grocy", "No transaction id in Grocy's answer: this one can't be undone");
                     if (fl) {
-                      grocy::queue.erase(grocy::queue.begin());
-                      if (grocy::queue.empty() && id(g_last_queued)) { id(g_last_tx) = tx; id(g_last_queued) = false; }
+                      const bool newest = !grocy::queue.empty() && grocy::queue.back().seq == s.seq;
+                      grocy::unqueue(s.seq);
+                      if (newest && id(g_last_queued)) { id(g_last_tx) = tx; id(g_last_queued) = false; }
+                      ESP_LOGI("grocy", "Sent %s (%u still waiting)", grocy::describe(s).c_str(), (unsigned) grocy::queue.size());
+                      id(g_ov_due) = true;
+                      if (undoing) {                      // Undo carries on with the transaction id
+                        id(g_undo_seq) = 0;
+                        id(g_undo_tx) = tx;
+                        if (tx.empty()) {
+                          id(g_status) = "Sent, can't be undone: " + grocy::describe(s);
+                          id(beep).execute("err:d=8,o=5,b=180:c,p,c,p,c");
+                        }
+                        id(g_dirty) = true;
+                        return;
+                      }
+                      if (!show) {
+                        id(last_result).publish_state(s.name + ": sent");
+                        id(g_dirty) = true;
+                        return;
+                      }
                       id(g_status) = "Sent " + grocy::describe(s);
                     } else {
                       id(g_last_tx) = tx;
@@ -2089,6 +2156,20 @@ script:
                     id(g_flash_ok) = true;
                     id(g_flash_until) = millis() + 900;
                     id(g_ov_due) = true;
+                  } else if (!grocy::refused_for_good(sc)) {
+                    // Grocy, or a proxy in front of it, can't take it right now (server error,
+                    // timeout, API key refused): keep it for later, as when Grocy can't be reached
+                    id(g_down) = true;
+                    id(g_down_t) = millis();
+                    ESP_LOGW("grocy", "Grocy answered %d to %s: kept for later", sc, grocy::describe(s).c_str());
+                    if (sc == 401 || sc == 403) ESP_LOGW("grocy", "Grocy refused the API key: check grocy_api_key");
+                    if (fl) {
+                      id(g_dirty) = true;
+                    } else {
+                      grocy::save_now = s;
+                      id(enqueue).execute();
+                    }
+                    return;
                   } else {
                     std::string msg = "Error " + std::to_string(sc);
                     if (!fl && id(g_known) && s.action <= grocy::SPOILED && id(g_stock) < s.qty) {
@@ -2101,11 +2182,20 @@ script:
                       });
                     }
                     if (fl) {                          // Grocy refused a waiting save: drop it, say so
-                      grocy::queue.erase(grocy::queue.begin());
-                      if (grocy::queue.empty()) id(g_last_queued) = false;
+                      if (!grocy::queue.empty() && grocy::queue.back().seq == s.seq) id(g_last_queued) = false;
+                      grocy::unqueue(s.seq);
+                      if (undoing) id(g_undo_seq) = 0;   // nothing left to undo
                       msg = "Not sent: " + grocy::describe(s) + ": " + msg;
+                      ESP_LOGW("grocy", "%s", msg.c_str());
                     }
                     if (msg.size() > 120) msg = msg.substr(0, 120);
+                    if (!show && !undoing) {             // shown once the unit is free (500 ms interval)
+                      id(g_bg_n) += 1;
+                      id(g_bg_msg) = id(g_bg_n) > 1 ? std::to_string(id(g_bg_n)) + " waiting saves not sent. Last: " + msg : msg;
+                      id(last_result).publish_state(s.name + ": " + msg);
+                      id(g_dirty) = true;
+                      return;
+                    }
                     id(g_status) = msg;
                     id(beep).execute("err:d=8,o=5,b=180:c,p,c,p,c");
                     id(g_flash_ok) = false;
@@ -2126,32 +2216,61 @@ script:
               - lambda: |-
                   id(g_down) = true;
                   id(g_down_t) = millis();
-                  if (id(g_flushing)) {                 // still down: try again later
+                  if (grocy::sending_from_queue) {      // still down: try again later
                     ESP_LOGW("grocy", "Grocy still unreachable, %u save(s) waiting", (unsigned) grocy::queue.size());
                     id(g_dirty) = true;
                   } else {
+                    grocy::save_now = grocy::sending;
                     id(enqueue).execute();              // don't lose it
                   }
 
-  # Undo the last save: drop it from the queue if it hasn't gone out, otherwise ask Grocy to undo it
+  # Undo the last save: drop it from the queue if it hasn't gone out, otherwise ask Grocy to undo
+  # it. If it's on its way to Grocy right now, wait for Grocy's answer first.
   - id: undo
     then:
       - lambda: |-
+          id(g_undo_desc) = id(g_last_desc);
+          id(g_undo_seq) = 0;
+          id(g_undo_tx).clear();
           if (id(g_last_queued) && !grocy::queue.empty()) {
-            grocy::queue.pop_back();
-            id(g_last_queued) = false;
-            id(g_status) = "Undone: " + id(g_last_desc) + " (never sent)";
-            id(last_result).publish_state(id(g_status));
-            id(beep).execute("u:d=16,o=6,b=200:g,c");
-            id(g_idle_t) = millis();
-            id(wake).execute();
+            id(g_undo_seq) = grocy::queue.back().seq;
+            if (id(transact).is_running() && grocy::sending_from_queue && grocy::sending.seq == id(g_undo_seq)) {
+              id(g_status) = "Undoing...";
+              id(g_dirty) = true;
+            }
+          } else {
+            id(g_undo_tx) = id(g_last_tx);
           }
+      # transact clears g_undo_seq when Grocy has taken (or refused) the save
+      - wait_until:
+          condition:
+            lambda: |-
+              return id(g_undo_seq) == 0 || !id(transact).is_running() ||
+                     !grocy::sending_from_queue || grocy::sending.seq != id(g_undo_seq);
+          timeout: 5s
+      - lambda: |-
+          const uint32_t seq = id(g_undo_seq);
+          if (seq == 0) return;
+          id(g_undo_seq) = 0;
+          if (id(transact).is_running() && grocy::sending_from_queue && grocy::sending.seq == seq) {
+            id(g_status) = "Grocy is slow: not undone";
+            id(beep).execute("err:d=4,o=4,b=120:c");
+          } else if (grocy::unqueue(seq)) {      // it never reached Grocy
+            if (grocy::queue.empty() || grocy::queue.back().seq < seq) id(g_last_queued) = false;
+            id(g_status) = "Undone: " + id(g_undo_desc) + " (never sent)";
+            id(beep).execute("u:d=16,o=6,b=200:g,c");
+          } else {
+            return;
+          }
+          id(last_result).publish_state(id(g_status));
+          id(g_idle_t) = millis();
+          id(wake).execute();
       - if:
           condition:
-            lambda: 'return !id(g_last_tx).empty();'
+            lambda: 'return !id(g_undo_tx).empty();'
           then:
             - http_request.post:
-                url: !lambda 'return std::string("${grocy_url}/api/stock/transactions/") + grocy::url_encode(id(g_last_tx)) + "/undo";'
+                url: !lambda 'return std::string("${grocy_url}/api/stock/transactions/") + grocy::url_encode(id(g_undo_tx)) + "/undo";'
                 request_headers:
                   GROCY-API-KEY: !secret grocy_reader__grocy_api_key
                   Accept: application/json
@@ -2163,8 +2282,9 @@ script:
                         const int sc = response->status_code;
                         id(g_down) = false;
                         if (sc >= 200 && sc < 300) {
-                          id(g_status) = "Undone: " + id(g_last_desc);
-                          id(g_last_tx).clear();
+                          id(g_status) = "Undone: " + id(g_undo_desc);
+                          if (id(g_last_tx) == id(g_undo_tx)) id(g_last_tx).clear();
+                          id(g_undo_tx).clear();
                           id(beep).execute("u:d=16,o=6,b=200:g,c");
                           id(g_flash_ok) = true;
                           id(g_flash_until) = millis() + 900;
