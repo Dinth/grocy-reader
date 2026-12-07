@@ -258,8 +258,6 @@ globals:
   - { id: g_cfg_try,   type: int,         initial_value: "0" }
   - { id: g_cfg_probe, type: uint32_t,    initial_value: "0" }   # baud rate being tried
   - { id: g_cfg_baud,  type: uint32_t,    initial_value: "0" }   # baud rate the scanner answered on
-  - { id: g_cfg_inv,   type: bool,        initial_value: "false" } # trying inverted signals
-  - { id: g_cfg_inv_ok, type: bool,       initial_value: "false" } # scanner answered with inverted signals
   - { id: g_cfg_mode,  type: int,         initial_value: "-1" }  # mode setting (zone 0x0000) the scanner reported
   - { id: g_cfg_dirty, type: bool,        initial_value: "false" } # setup changed a scanner setting: save it to its flash
   - { id: g_knob_st,   type: int,         initial_value: "0" }   # g_state when the knob was pushed
@@ -293,12 +291,10 @@ uart:
           if (bytes.size() >= 2 && bytes[0] == 0x02 && bytes[1] == 0x00) {
             if (id(g_cfg_wait) == 0x100) {
               id(g_cfg_baud) = id(g_cfg_probe);
-              id(g_cfg_inv_ok) = id(g_cfg_inv);
               id(g_cfg_mode) = bytes.size() >= 5 ? bytes[4] : -1;
               id(g_cfg_wait) = 0;
-              ESP_LOGI("scanner", "Scanner answered at %u baud%s (mode setting 0x%02X)",
-                       (unsigned) id(g_cfg_baud), id(g_cfg_inv) ? ", inverted signals" : "",
-                       bytes.size() >= 5 ? bytes[4] : 0);
+              ESP_LOGI("scanner", "Scanner answered at %u baud (mode setting 0x%02X)",
+                       (unsigned) id(g_cfg_baud), bytes.size() >= 5 ? bytes[4] : 0);
             } else if (id(g_cfg_wait) == 0x0D && bytes.size() >= 5 && bytes[2] == 0x00 && bytes[3] == 0x01) {
               const uint8_t v = bytes[4];
               const uint8_t nv = v & ~0x03;          // bits 1-0 = 00: output over serial
@@ -1160,7 +1156,8 @@ script:
             ESP_LOGI("scanner", "Check: the scanner is holding its TX wire (GPIO6) high - it is powered and its serial output is active");
           else
             ESP_LOGW("scanner", "Check: nothing is driving GPIO6 - the scanner's serial output is off, or it is not running");
-      # 2. Ask it for its settings at six speeds, normal then inverted signals.
+      # 2. Ask it for its settings at six speeds. Normal signals only: inverted ones would hold the
+      #    scanner's RX wire low for seconds, which can lock it up until it is switched off and on.
       - lambda: |-
           {  // mode to write = the "Scanner mode" setting (read here, in case it was restored without an event)
             static const uint8_t MB[] = {0xD7, 0xEB, 0xD6, 0xEA};
@@ -1170,31 +1167,25 @@ script:
           id(g_cfg_baud) = 0;
           id(g_cfg_try) = 0;
           id(g_cfg_probe) = ${scanner_baud};   // the UART is already at this speed: first tries need no re-setup
-          id(g_cfg_inv) = false;
           id(g_cfg_dirty) = false;
           ESP_LOGI("scanner", "Setup: looking for the scanner");
       - while:
           condition:
-            lambda: 'return id(g_cfg_baud) == 0 && id(g_cfg_try) < 16;'
+            lambda: 'return id(g_cfg_baud) == 0 && id(g_cfg_try) < 8;'   # 8 = entries in B[] below
           then:
             - lambda: |-
                 // 9600 (the normal speed) is tried 3 times first, without touching the UART settings,
-                // in case the scanner is busy for a moment; then the other speeds, then inverted.
+                // in case the scanner is busy for a moment; then the other speeds.
                 static const uint32_t B[] = {9600, 9600, 9600, 115200, 57600, 38400, 19200, 4800};
                 if (id(g_cfg_baud) != 0) return;
                 const int t = id(g_cfg_try)++;
-                const uint32_t b = B[t % 8];
-                const bool inv = t >= 8;
-                if (b != id(g_cfg_probe) || inv != id(g_cfg_inv)) {
-                  id(g_cfg_inv) = inv;
+                const uint32_t b = B[t];
+                if (b != id(g_cfg_probe)) {
                   id(g_cfg_probe) = b;
                   id(scanner_uart).set_baud_rate(b);
                   id(scanner_uart).load_settings(false);
-                  if (inv)
-                    uart_set_line_inverse((uart_port_t) id(scanner_uart).get_hw_serial_number(),
-                                          UART_SIGNAL_TXD_INV | UART_SIGNAL_RXD_INV);
                 }
-                ESP_LOGI("scanner", "Trying %u baud%s (try %d)", (unsigned) b, inv ? ", inverted" : "", t + 1);
+                ESP_LOGI("scanner", "Trying %u baud (try %d)", (unsigned) b, t + 1);
                 id(g_cfg_wait) = 0x100;
                 const uint8_t f[] = {0x7E, 0x00, 0x07, 0x01, 0x00, 0x00, 0x01, 0x01, 0x41};   // read mode setting
                 id(scanner_uart).write_array(f, sizeof(f));
@@ -1206,8 +1197,9 @@ script:
             - lambda: |-
                 id(g_cfg_wait) = 0;
                 id(scanner_uart).set_baud_rate(${scanner_baud});
-                id(scanner_uart).load_settings(false);   // also clears the inversion
-                ESP_LOGW("scanner", "No reply at any speed, normal or inverted.");
+                id(scanner_uart).load_settings(false);
+                ESP_LOGW("scanner", "No reply at any speed. If the scanner beeps at barcodes but nothing arrives, "
+                                    "it has locked up: switch it off and on with the rocker (installing firmware doesn't).");
           else:
             # Write only what differs, so the scanner's flash isn't rewritten at every start
             - if:
@@ -1255,8 +1247,6 @@ script:
                 if (id(g_cfg_baud) != ${scanner_baud})
                   ESP_LOGW("scanner", "The scanner runs at %u baud: set scanner_baud: \"%u\" in substitutions so it stays that way after a restart",
                            (unsigned) id(g_cfg_baud), (unsigned) id(g_cfg_baud));
-                if (id(g_cfg_inv_ok))
-                  ESP_LOGW("scanner", "The scanner uses inverted signals: add 'inverted: true' to both rx_pin and tx_pin");
 
   # all sounds except the test beep go through here, so the "Beeps" switch can silence them
   - id: beep
