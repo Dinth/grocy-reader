@@ -468,5 +468,55 @@ inline PVec<Barcode> barcodes;             // copy of Grocy's barcodes
 inline PVec<Barcode> new_barcodes;         // the next copy, while it loads
 inline int cache_last_id = 0;              // highest id in the copy so far (pages come in id order)
 
+// Hands an HTTP reply to ArduinoJson a piece at a time (ArduinoJson calls read() and readBytes()),
+// so a reply of any length is parsed through a 512-byte buffer instead of being kept whole.
+// C is ESPHome's HttpContainer: its read() gives > 0 bytes, 0 for "nothing yet" or "all read"
+// (is_read_complete() tells them apart), < 0 for an error. tick(waiting) runs after every read
+// (feed the watchdog there, and pause when waiting) and returns the milliseconds since the start;
+// past limit_ms the reply counts as ended. A reply that ends early leaves ArduinoJson with
+// IncompleteInput, and cut_short() says it didn't finish.
+template<typename C, typename Tick> class BodyReader {
+ public:
+  BodyReader(C *c, Tick tick, uint32_t limit_ms) : c_(c), tick_(tick), limit_(limit_ms) {}
+  int read() { return (pos_ < len_ || fill_()) ? buf_[pos_++] : -1; }
+  size_t readBytes(char *out, size_t n) {
+    size_t k = 0;
+    while (k < n && (pos_ < len_ || fill_())) {
+      const size_t m = std::min(n - k, len_ - pos_);
+      memcpy(out + k, buf_ + pos_, m);
+      pos_ += m;
+      k += m;
+    }
+    return k;
+  }
+  size_t total() const { return total_; }      // bytes received so far
+  bool cut_short() const { return cut_; }      // a read error or the time limit, not the end of the reply
+
+ private:
+  bool fill_() {
+    while (!end_) {
+      const int r = c_->read(buf_, sizeof(buf_));
+      const uint32_t t = tick_(r == 0);
+      if (r > 0) {
+        len_ = (size_t) r;
+        pos_ = 0;
+        total_ += len_;
+        if (t >= limit_) cut_ = end_ = true;   // this piece still counts
+        return true;
+      }
+      if (r < 0) cut_ = end_ = true;
+      else if (c_->is_read_complete()) end_ = true;
+      else if (t >= limit_) cut_ = end_ = true;
+    }
+    return false;
+  }
+  C *c_;
+  Tick tick_;
+  uint32_t limit_;
+  uint8_t buf_[512];
+  size_t len_ = 0, pos_ = 0, total_ = 0;
+  bool end_ = false, cut_ = false;
+};
+
 }  // namespace grocy
 

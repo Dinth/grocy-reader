@@ -2405,8 +2405,9 @@ script:
           request_headers:
             GROCY-API-KEY: !secret grocy_reader__grocy_api_key
             Accept: application/json
-          capture_response: true
-          max_response_buffer_size: 65536
+          # No capture_response: the lambda reads the reply itself, piece by piece, so it can
+          # be any length (each entry carries the whole product, long description and all).
+          # The unit is idle while this runs; a reply normally takes well under a second.
           on_response:
             then:
               - lambda: |-
@@ -2422,9 +2423,20 @@ script:
                     filter[k][0]["product"]["name"] = true;
                   }
                   filter["missing_products"][0]["name"] = true;
+                  // read and parse together: only the names and dates are kept
+                  auto tick = [t0 = millis()](bool waiting) -> uint32_t {
+                    App.feed_wdt();
+                    if (waiting) delay(1);
+                    return millis() - t0;
+                  };
+                  grocy::BodyReader<esphome::http_request::HttpContainer, decltype(tick)> rd(response.get(), tick, 10000);
                   JsonDocument doc;
-                  DeserializationError err = deserializeJson(doc, body, DeserializationOption::Filter(filter));
-                  if (err && err != DeserializationError::IncompleteInput) {
+                  DeserializationError err = deserializeJson(doc, rd, DeserializationOption::Filter(filter));
+                  if (err == DeserializationError::IncompleteInput) {
+                    ESP_LOGW("grocy", "Overview: reply cut off after %u bytes; keeping the last one", (unsigned) rd.total());
+                    return;
+                  }
+                  if (err) {
                     ESP_LOGW("grocy", "Overview: JSON error %s", err.c_str());
                     return;
                   }
@@ -2450,7 +2462,8 @@ script:
                   id(g_low) = low;
                   id(g_ov_ok) = true;
                   id(g_ov_due) = false;
-                  ESP_LOGI("grocy", "Overview: %u due soon, %u below minimum", (unsigned) due.size(), (unsigned) low.size());
+                  ESP_LOGI("grocy", "Overview: %u due soon, %u below minimum (%u KB from Grocy)", (unsigned) due.size(),
+                           (unsigned) low.size(), (unsigned) ((rd.total() + 512) / 1024));
                   if (id(g_dash)) id(g_dirty) = true;
           on_error:
             then:
