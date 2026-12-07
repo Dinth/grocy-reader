@@ -199,6 +199,8 @@ globals:
   - { id: g_opened,    type: float,       initial_value: "0" }   # amount already opened
   - { id: g_open_days, type: int,         initial_value: "0" }   # use within N days after opening
   - { id: g_frz_days,  type: int,         initial_value: "0" }   # best-before days after freezing
+  - { id: g_thaw_days, type: int,         initial_value: "0" }   # best-before days after thawing
+  - { id: g_cut,       type: bool,        initial_value: "false" } # Grocy's product answer was too long to read in full
   - { id: g_def_loc,   type: int,         initial_value: "0" }   # product's default location
   - { id: g_def_frz,   type: bool,        initial_value: "false" } #   ... is a freezer
   - { id: g_def_loc_name, type: std::string }
@@ -259,6 +261,8 @@ globals:
   - { id: g_cfg_inv,   type: bool,        initial_value: "false" } # trying inverted signals
   - { id: g_cfg_inv_ok, type: bool,       initial_value: "false" } # scanner answered with inverted signals
   - { id: g_cfg_mode,  type: int,         initial_value: "-1" }  # mode setting (zone 0x0000) the scanner reported
+  - { id: g_cfg_dirty, type: bool,        initial_value: "false" } # setup changed a scanner setting: save it to its flash
+  - { id: g_knob_st,   type: int,         initial_value: "0" }   # g_state when the knob was pushed
   - { id: scanner_mode_byte, type: int,   initial_value: "0xD7" } # mode to write, from the "Scanner mode" setting
 
 # ── Scanner on UART ──────────────────────────────────────────
@@ -298,8 +302,13 @@ uart:
             } else if (id(g_cfg_wait) == 0x0D && bytes.size() >= 5 && bytes[2] == 0x00 && bytes[3] == 0x01) {
               const uint8_t v = bytes[4];
               const uint8_t nv = v & ~0x03;          // bits 1-0 = 00: output over serial
-              ESP_LOGI("scanner", "Output setting 0x%02X -> 0x%02X (serial)", v, nv);
               id(g_cfg_wait) = 0;
+              if (nv == v) {
+                ESP_LOGI("scanner", "Output setting 0x%02X: serial already", v);
+                return;
+              }
+              ESP_LOGI("scanner", "Output setting 0x%02X -> 0x%02X (serial)", v, nv);
+              id(g_cfg_dirty) = true;
               uint8_t f[9] = {0x7E, 0x00, 0x08, 0x01, 0x00, 0x0D, nv, 0, 0};
               uint16_t c = 0;                        // CRC-CCITT over type..data, as in the GM861 manual
               for (int i = 2; i < 7; i++) {
@@ -428,6 +437,7 @@ binary_sensor:
     on_press:
       - lambda: |-
           ESP_LOGI("knob", "Pushed");
+          id(g_knob_st) = id(g_state);              // the hold handlers below run after a cancel changed it
           if (id(beeps_on).state && id(knob_clicks).state && !id(buzzer).is_playing()) id(buzzer).play("tick:d=32,o=6,b=250:c");
     on_click:
       - min_length: 20ms
@@ -442,7 +452,7 @@ binary_sensor:
         max_length: 6s
         then:
           - lambda: |-
-              if (id(g_state) != 0) return;            // an item is staged: that hold was a cancel
+              if (id(g_knob_st) != 0) return;          // something was on screen: that hold was a cancel
               auto call = id(scanner_mode_sel).make_call();
               call.select_next(true);
               call.perform();
@@ -877,7 +887,7 @@ display:
         }
         if (mode == 2) {
           info += "    " + (id(g_price) < 0 ? std::string("${currency} -") : "${currency}" + grocy::money(id(g_price)));
-          const int eff = grocy::eff_bb_days(id(g_def_bb), id(g_frz_days), id(g_def_frz), loc_frz);
+          const int eff = grocy::eff_bb_days(id(g_def_bb), id(g_frz_days), id(g_thaw_days), id(g_def_frz), loc_frz);
           std::string bb;
           if (!id(g_bbd).empty()) bb = grocy::short_date(id(g_bbd));
           else if (eff == -1) bb = "never";
@@ -887,8 +897,9 @@ display:
         }
         it.print(M, 156, id(f_info), C_WHITE, fit(info, id(f_info)).c_str());
         if (!id(g_known)) {
-          it.print(M, 183, id(f_small), C_YELLOW, id(g_cur_pid) > 0 || id(g_pid) > 0
-                   ? "Grocy offline: sent when it's back" : "Grocy offline, barcode not known here: sent later");
+          it.print(M, 183, id(f_small), C_YELLOW, id(g_cut) ? "Product info too long to read: stock not known"
+                   : id(g_cur_pid) > 0 || id(g_pid) > 0 ? "Grocy offline: sent when it's back"
+                   : "Grocy offline, barcode not known here: sent later");
         } else if (mode == 0 && id(g_open)) {
           const std::string &u = (id(g_stock) == 1.0f) ? id(g_unit) : id(g_unit_pl);
           const float after = id(g_opened) + id(g_qty);
@@ -1133,8 +1144,10 @@ script:
           condition: { lambda: 'return gpio_get_level(GPIO_NUM_4) == 1;' }
           then: [ script.execute: scanner_setup ]
 
+  # Queued: a mode chosen while it runs gets a second run, which writes that mode.
   - id: scanner_setup
-    mode: single
+    mode: queued
+    max_runs: 2
     then:
       # 1. Is anything driving the scanner's TX wire? Pull the RX pin (GPIO6) down weakly:
       #    a live scanner holds it high anyway, a dead or silent one lets it fall.
@@ -1158,9 +1171,11 @@ script:
           id(g_cfg_try) = 0;
           id(g_cfg_probe) = ${scanner_baud};   // the UART is already at this speed: first tries need no re-setup
           id(g_cfg_inv) = false;
+          id(g_cfg_dirty) = false;
           ESP_LOGI("scanner", "Setup: looking for the scanner");
-      - repeat:
-          count: 16
+      - while:
+          condition:
+            lambda: 'return id(g_cfg_baud) == 0 && id(g_cfg_try) < 16;'
           then:
             - lambda: |-
                 // 9600 (the normal speed) is tried 3 times first, without touching the UART settings,
@@ -1194,15 +1209,14 @@ script:
                 id(scanner_uart).load_settings(false);   // also clears the inversion
                 ESP_LOGW("scanner", "No reply at any speed, normal or inverted.");
           else:
+            # Write only what differs, so the scanner's flash isn't rewritten at every start
             - if:
-                # Already set up: write nothing, so the scanner's flash isn't rewritten at every start
                 condition:
-                  lambda: 'return id(g_cfg_mode) == id(scanner_mode_byte);'
+                  lambda: 'return id(g_cfg_mode) != id(scanner_mode_byte);'
                 then:
-                  - lambda: 'ESP_LOGI("scanner", "Scanner already set up (mode 0x%02X), nothing to change", id(scanner_mode_byte));'
-                else:
                   - lambda: |-
                       ESP_LOGI("scanner", "Setup: mode 0x%02X (was 0x%02X)", id(scanner_mode_byte), id(g_cfg_mode) & 0xFF);
+                      id(g_cfg_dirty) = true;
                       // zone 0x0000 (GM861 manual V1.2.4): bit 7 LED on success, bit 6 beep on,
                       // bits 5-4 and 3-2 light (01 only while reading, 10 always on), bits 1-0 mode
                       // (10 continuous, 11 induction). Chosen with the "Scanner mode" setting.
@@ -1215,25 +1229,34 @@ script:
                       f[7] = c >> 8; f[8] = c & 0xFF;
                       id(scanner_uart).write_array(f, sizeof(f));
                   - delay: 400ms
+            # Output over serial: checked every time, as a configuration barcode can switch it to USB
+            # (the reply is handled with the UART data above, which writes it if it isn't serial)
+            - lambda: |-
+                ESP_LOGI("scanner", "Setup: reading output setting");
+                id(g_cfg_wait) = 0x0D;
+                const uint8_t f[] = {0x7E, 0x00, 0x07, 0x01, 0x00, 0x0D, 0x01, 0x77, 0x1D};
+                id(scanner_uart).write_array(f, sizeof(f));
+            - delay: 600ms
+            - lambda: |-
+                if (id(g_cfg_wait) != 0) { id(g_cfg_wait) = 0; ESP_LOGW("scanner", "No reply to the output read"); }
+            - if:
+                condition:
+                  lambda: 'return id(g_cfg_dirty);'
+                then:
                   - lambda: |-
-                      ESP_LOGI("scanner", "Setup: reading output setting");
-                      id(g_cfg_wait) = 0x0D;
-                      const uint8_t f[] = {0x7E, 0x00, 0x07, 0x01, 0x00, 0x0D, 0x01, 0x77, 0x1D};
-                      id(scanner_uart).write_array(f, sizeof(f));
-                  - delay: 600ms
-                  - lambda: |-
-                      if (id(g_cfg_wait) != 0) { id(g_cfg_wait) = 0; ESP_LOGW("scanner", "No reply to the output read"); }
                       ESP_LOGI("scanner", "Setup: saving to scanner flash");
                       const uint8_t f[] = {0x7E, 0x00, 0x09, 0x01, 0x00, 0x00, 0x00, 0xDE, 0xC8};
                       id(scanner_uart).write_array(f, sizeof(f));
                   - delay: 400ms
-                  - lambda: |-
-                      if (id(g_cfg_baud) != ${scanner_baud})
-                        ESP_LOGW("scanner", "The scanner runs at %u baud: set scanner_baud: \"%u\" in substitutions so it stays that way after a restart",
-                                 (unsigned) id(g_cfg_baud), (unsigned) id(g_cfg_baud));
-                      if (id(g_cfg_inv_ok))
-                        ESP_LOGW("scanner", "The scanner uses inverted signals: add 'inverted: true' to both rx_pin and tx_pin");
-                      ESP_LOGI("scanner", "Setup finished - power-cycle and wave a barcode in front of the scanner");
+                  - lambda: 'ESP_LOGI("scanner", "Setup finished - power-cycle and wave a barcode in front of the scanner");'
+                else:
+                  - lambda: 'ESP_LOGI("scanner", "Scanner already set up (mode 0x%02X), nothing to change", id(scanner_mode_byte));'
+            - lambda: |-
+                if (id(g_cfg_baud) != ${scanner_baud})
+                  ESP_LOGW("scanner", "The scanner runs at %u baud: set scanner_baud: \"%u\" in substitutions so it stays that way after a restart",
+                           (unsigned) id(g_cfg_baud), (unsigned) id(g_cfg_baud));
+                if (id(g_cfg_inv_ok))
+                  ESP_LOGW("scanner", "The scanner uses inverted signals: add 'inverted: true' to both rx_pin and tx_pin");
 
   # all sounds except the test beep go through here, so the "Beeps" switch can silence them
   - id: beep
@@ -1408,48 +1431,67 @@ script:
             then:
               - lambda: |-
                   id(g_down) = false;
-                  if (response->status_code == 200) {
-                    std::string name = id(g_code), unit, unit_pl, loc_name;
-                    float stock = 0, opened = 0;
-                    int def_bb = 0, pid = 0, def_loc = 0, open_days = 0, frz_days = 0;
-                    bool def_frz = false;
+                  const int sc = response->status_code;
+                  std::string fail_name, fail_status;        // set when the scan can't go on
+                  if (sc == 200) {
                     // Grocy sends numbers as numbers or as strings, depending on version and database
                     auto as_int = [](JsonVariant v) -> int { return v.is<const char*>() ? atoi(v.as<const char*>()) : v.as<int>(); };
                     auto as_flt = [](JsonVariant v) -> float { return v.is<const char*>() ? (float) atof(v.as<const char*>()) : v.as<float>(); };
-                    json::parse_json(body, [&](JsonObject root) -> bool {
-                      JsonVariant p = root["product"];
-                      if (p["name"].is<const char*>()) name = p["name"].as<std::string>();
-                      pid = as_int(p["id"]);
-                      def_bb = as_int(p["default_best_before_days"]);
-                      open_days = as_int(p["default_best_before_days_after_open"]);
-                      frz_days = as_int(p["default_best_before_days_after_freezing"]);
-                      def_loc = as_int(p["location_id"]);
-                      stock = as_flt(root["stock_amount"]);
-                      opened = as_flt(root["stock_amount_opened"]);
-                      JsonVariant q = root["quantity_unit_stock"];
+                    // Only the fields used. A long description (a pasted picture, say) can make the
+                    // answer bigger than the buffer: the product's id and name come before it, the
+                    // stock figures after it.
+                    JsonDocument filter;
+                    for (const char *k : {"id", "name", "location_id", "default_best_before_days", "default_best_before_days_after_open",
+                                          "default_best_before_days_after_freezing", "default_best_before_days_after_thawing"})
+                      filter["product"][k] = true;
+                    filter["stock_amount"] = true;
+                    filter["stock_amount_opened"] = true;
+                    filter["quantity_unit_stock"]["name"] = true;
+                    filter["quantity_unit_stock"]["name_plural"] = true;
+                    filter["location"]["name"] = true;
+                    filter["location"]["is_freezer"] = true;
+                    JsonDocument doc;
+                    const DeserializationError err = deserializeJson(doc, body, DeserializationOption::Filter(filter));
+                    const bool cut = err == DeserializationError::IncompleteInput;
+                    JsonVariant p = doc["product"];
+                    const int pid = as_int(p["id"]);
+                    const bool have_stock = !doc["stock_amount"].isNull();
+                    std::string name = p["name"].is<const char*>() ? p["name"].as<std::string>() : id(g_code);
+                    if ((err && !cut) || pid <= 0) {
+                      ESP_LOGW("grocy", "Lookup: can't read Grocy's answer (%s, %u bytes)", err.c_str(), (unsigned) body.size());
+                      fail_name = "Grocy's answer unreadable";
+                      fail_status = id(g_code);
+                    } else if (!have_stock && id(g_scan_mode) == 3) {
+                      fail_name = name;
+                      fail_status = "Product info too long for a stock check";
+                    } else {
+                      if (cut) ESP_LOGW("grocy", "Lookup: Grocy's answer for %s is longer than the buffer: %s", name.c_str(),
+                                        have_stock ? "read what fitted" : "stock not known");
+                      std::string unit, unit_pl, loc_name;
+                      JsonVariant q = doc["quantity_unit_stock"];
                       if (q["name"].is<const char*>()) unit = q["name"].as<std::string>();
                       if (q["name_plural"].is<const char*>()) unit_pl = q["name_plural"].as<std::string>();
-                      JsonVariant l = root["location"];
+                      JsonVariant l = doc["location"];
                       if (l["name"].is<const char*>()) loc_name = l["name"].as<std::string>();
-                      def_frz = as_int(l["is_freezer"]) == 1 || (l["is_freezer"].is<bool>() && l["is_freezer"].as<bool>());
-                      return true;
-                    });
-                    id(g_name) = name;
-                    id(g_stock) = stock;
-                    id(g_opened) = opened;
-                    id(g_def_bb) = def_bb;
-                    id(g_open_days) = open_days;
-                    id(g_frz_days) = frz_days;
-                    id(g_cur_pid) = pid;
-                    id(g_def_loc) = def_loc;
-                    id(g_def_frz) = def_frz;
-                    id(g_def_loc_name) = loc_name;
-                    id(g_unit) = unit;
-                    id(g_unit_pl) = unit_pl.empty() ? unit : unit_pl;
-                    id(g_known) = true;
-                    id(stage_item).execute();
+                      id(g_name) = name;
+                      id(g_stock) = as_flt(doc["stock_amount"]);
+                      id(g_opened) = as_flt(doc["stock_amount_opened"]);
+                      id(g_def_bb) = as_int(p["default_best_before_days"]);
+                      id(g_open_days) = as_int(p["default_best_before_days_after_open"]);
+                      id(g_frz_days) = as_int(p["default_best_before_days_after_freezing"]);
+                      id(g_thaw_days) = as_int(p["default_best_before_days_after_thawing"]);
+                      id(g_cur_pid) = pid;
+                      id(g_def_loc) = as_int(p["location_id"]);
+                      id(g_def_frz) = as_int(l["is_freezer"]) == 1 || (l["is_freezer"].is<bool>() && l["is_freezer"].as<bool>());
+                      id(g_def_loc_name) = loc_name;
+                      id(g_unit) = unit;
+                      id(g_unit_pl) = unit_pl.empty() ? unit : unit_pl;
+                      id(g_known) = have_stock;
+                      id(g_cut) = !have_stock;
+                      id(stage_item).execute();
+                      return;
+                    }
                   } else {
-                    const int sc = response->status_code;
                     if (sc <= 0 || sc >= 500 || sc == 408 || sc == 429) {
                       // no connection, or Grocy (or a proxy in front of it) can't answer right now:
                       // same as unreachable
@@ -1461,24 +1503,26 @@ script:
                     }
                     // Grocy answers 400 for a barcode it doesn't know; anything else is a real fault
                     if (sc == 400 || sc == 404) {
-                      id(g_name) = "Unknown barcode";
-                      id(g_status) = id(g_code);
+                      fail_name = "Unknown barcode";
+                      fail_status = id(g_code);
                     } else if (sc == 401 || sc == 403) {
-                      id(g_name) = "Grocy refused the API key";
-                      id(g_status) = "Check grocy_api_key (error " + std::to_string(sc) + ")";
+                      fail_name = "Grocy refused the API key";
+                      fail_status = "Check grocy_api_key (error " + std::to_string(sc) + ")";
                     } else {
-                      id(g_name) = "Grocy error " + std::to_string(sc);
-                      id(g_status) = id(g_code);
+                      fail_name = "Grocy error " + std::to_string(sc);
+                      fail_status = id(g_code);
                     }
-                    id(g_state) = 0; id(g_last_time) = millis();
-                    id(last_product).publish_state("Unknown");
-                    id(last_result).publish_state(id(g_name) + " " + id(g_code));
-                    id(beep).execute("err:d=8,o=5,b=180:c,p,c,p,c");
-                    id(g_flash_ok) = false;
-                    id(g_flash_until) = millis() + 1500;
-                    id(wake).execute();
-                    id(next_pending).execute();
                   }
+                  id(g_name) = fail_name;
+                  id(g_status) = fail_status;
+                  id(g_state) = 0; id(g_last_time) = millis();
+                  id(last_product).publish_state("Unknown");
+                  id(last_result).publish_state(id(g_name) + " " + id(g_code));
+                  id(beep).execute("err:d=8,o=5,b=180:c,p,c,p,c");
+                  id(g_flash_ok) = false;
+                  id(g_flash_until) = millis() + 1500;
+                  id(wake).execute();
+                  id(next_pending).execute();
           on_error:
             then:
               - lambda: 'id(g_down) = true; id(g_down_t) = millis();'
@@ -1531,6 +1575,8 @@ script:
           id(g_def_bb) = 0;
           id(g_open_days) = 0;
           id(g_frz_days) = 0;
+          id(g_thaw_days) = 0;
+          id(g_cut) = false;
           id(g_def_loc) = 0;
           id(g_def_frz) = false;
           id(g_def_loc_name).clear();
@@ -1868,8 +1914,9 @@ script:
             for (size_t n = 0; n < id(g_loc_ids).size(); n++)
               if (id(g_loc_ids)[n] == id(g_loc)) loc_frz = id(g_loc_frz)[n];
             if (id(g_loc) != 0 && id(g_loc) != id(g_def_loc)) s.loc = id(g_loc);
-            // into the freezer: the product's "after freezing" best-before, unless a date was typed
-            const int eff = grocy::eff_bb_days(id(g_def_bb), id(g_frz_days), id(g_def_frz), loc_frz);
+            // into or out of the freezer: the product's "after freezing" or "after thawing"
+            // best-before, unless a date was typed
+            const int eff = grocy::eff_bb_days(id(g_def_bb), id(g_frz_days), id(g_thaw_days), id(g_def_frz), loc_frz);
             if (s.bbd.empty() && eff != id(g_def_bb)) {
               auto now = id(sntp_clock).now();
               if (eff == -1) s.bbd = "2999-12-31";
@@ -2353,10 +2400,24 @@ script:
                     return;
                   }
                   const int page = ph == 2 ? 20 : 100;
+                  // A page bigger than the buffer ends part-way through its last entry: leave that
+                  // one out, the next page starts with it. A single entry bigger than the buffer
+                  // is skipped.
+                  size_t use = arr.size();
+                  if (cut) {
+                    if (use <= 1) {
+                      ESP_LOGW("grocy", "Copying Grocy's lists: entry %d is bigger than the buffer, skipped", id(g_cache_off) + 1);
+                      id(g_cache_off) += 1;
+                      return;
+                    }
+                    use--;
+                  }
                   // Pages come in id order, so every id is higher than the last one. If not, Grocy
                   // ignored limit/offset and is sending the same entries again: stop there.
                   bool stop = false;
+                  size_t seen = 0;
                   for (JsonVariant o : arr) {
+                    if (seen++ >= use) break;
                     const int oid = as_int(o["id"]);
                     if (oid <= grocy::cache_last_id) { stop = true; break; }
                     if (ph == 2 ? grocy::new_products.size() >= grocy::MAX_PRODUCTS
@@ -2374,11 +2435,6 @@ script:
                   }
                   if (stop)
                     ESP_LOGW("grocy", "Copying Grocy's lists: stopped at %u entries (step %d)", (unsigned) id(g_cache_off) + got, ph);
-                  if (cut && got == 0 && !stop) {
-                    ESP_LOGW("grocy", "Copying Grocy's lists: one entry is bigger than the buffer, giving up");
-                    id(g_cache_phase) = 0;
-                    return;
-                  }
                   id(g_cache_off) += got;
                   if (stop || (!cut && (int) arr.size() < page)) {    // last page
                     if (ph == 2) {

@@ -46,7 +46,8 @@ switch back to using it up.
 **Where it goes.** When buying, the bottom line shows where the item will be stored: the
 product's usual place in Grocy. `*` steps through your Grocy storage places. Putting something in
 a freezer that normally lives elsewhere gives it the product's "after freezing" best-before days,
-unless you typed a date yourself.
+and putting something that normally lives in a freezer anywhere else gives it the "after thawing"
+days, unless you typed a date yourself (or the product has no such days set in Grocy).
 
 The knob works while an item is on screen too:
 - turning it with a field open changes the value: amount ±1, price ±0.10, date ±1 day
@@ -149,8 +150,10 @@ Four combinations of scan mode and lamp:
 
 Change it on the device's web page, or hold the knob for 2-6 seconds with nothing on screen to step
 through them. The setting is saved in the scanner itself, and the firmware checks it each time the
-scanner powers up, writing it again only if it's different. Holding the knob for about 8 seconds
-reruns the full scanner setup.
+scanner powers up, writing it again only if it's different. It also checks that the scanner still
+sends barcodes over its serial wire (a configuration barcode from the scanner's manual can switch
+that to USB) and puts it back if not. Holding the knob for about 8 seconds reruns the full scanner
+setup.
 
 ## Settings
 

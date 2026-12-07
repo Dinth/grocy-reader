@@ -154,11 +154,17 @@ inline int days_until(const std::string &iso, int ty, int tm, int td) {
   return (int) (s >= 0 ? (s + 43200) / 86400 : (s - 43200) / 86400);
 }
 
-// Default best-before days for a purchase going to a place: a product that normally lives
-// outside the freezer gets its "after freezing" days when it goes into one (if it has them).
-// -1 = never.
+// Default best-before days for a purchase going to a place, as Grocy does it: a product that
+// normally lives outside the freezer gets its "after freezing" days when it goes into one, and
+// one that normally lives in a freezer gets its "after thawing" days when it goes anywhere else
+// (each only if the product has them). -1 = never.
+inline int eff_bb_days(int def_days, int freeze_days, int thaw_days, bool default_is_freezer, bool to_freezer) {
+  if (to_freezer && !default_is_freezer && freeze_days != 0) return freeze_days;
+  if (!to_freezer && default_is_freezer && thaw_days > 0) return thaw_days;
+  return def_days;
+}
 inline int eff_bb_days(int def_days, int freeze_days, bool default_is_freezer, bool to_freezer) {
-  return (to_freezer && !default_is_freezer && freeze_days != 0) ? freeze_days : def_days;
+  return eff_bb_days(def_days, freeze_days, 0, default_is_freezer, to_freezer);
 }
 
 // ── Accent-free matching ─────────────────────────────────────
@@ -331,8 +337,9 @@ inline std::string describe(const Save &s) {
 inline std::string pack_save(const Save &s) {
   std::string name = s.name;
   while (name.size() > 40) pop_utf8(name);
-  char b[64];
-  snprintf(b, sizeof b, "%d\x1F%d\x1F%g\x1F%g\x1F%d\x1F", s.action, s.pid, s.qty, s.price, s.loc);
+  char b[96];   // room for the longest numbers
+  // %.9g: enough digits to get the same float back (%g keeps only 6: 12345.67 -> 12345.7)
+  snprintf(b, sizeof b, "%d\x1F%d\x1F%.9g\x1F%.9g\x1F%d\x1F", s.action, s.pid, s.qty, s.price, s.loc);
   return std::string(b) + (s.pid > 0 ? std::string() : s.code) + "\x1F" + s.bbd + "\x1F" + name + "\x1E";
 }
 
