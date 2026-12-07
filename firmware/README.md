@@ -79,7 +79,15 @@ the HTTP timeout (2 s, `timeout:` under `http_request:`) when Grocy's machine ca
 all. That's why the unit asks less and less often while Grocy is away, and only when nobody's
 using it. Raise the timeout if your Grocy is slow or reached over the internet. Saves have their
 own, longer one (`save_timeout`, 8 s), so that a slow Grocy still gets to answer. A save that
-gets no answer is looked for in Grocy's stock journal before it's sent again.
+gets no answer is looked for in Grocy's stock journal before it's sent again. The background
+requests below wait longer too (`background_timeout_ms`, 6 s); a scan doesn't wait behind one,
+it's dropped and asked again later.
+
+A Grocy that connects but doesn't answer in time shows up as `HTTP Request failed; URL: ...;
+Code: -1`. For a lookup the item is then shown without Grocy, as when it can't be reached. For
+the copy of the product list, the same page is asked for again 10 seconds later. If you see it
+often, Grocy is taking more than 2 seconds for some answers: `Grocy took 1.8 s to answer a small
+question` in the log shows how close it runs. Raise `timeout:` then.
 
 In the background, while nobody's using it, the unit asks Grocy:
 

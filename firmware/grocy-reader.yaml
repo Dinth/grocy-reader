@@ -58,6 +58,7 @@ substitutions:
   due_soon_days: "3"       # idle screen: what's due within this many days
   abandon_s: "120"         # an item that won't save by itself (waiting for #, a bad date, not enough in stock) is dropped after this long
   save_timeout: "8s"       # how long a save may wait for Grocy's answer before it's kept for later
+  background_timeout_ms: "6000"   # ... and a request nobody is waiting for (the copies, the overview)
   rocker_sleeps: "true"    # false: the unit stays awake with the rocker off (the debug build)
   scanner_baud: "9600"     # Scanner setup reports it if your scanner uses another speed
   enc_steps_per_click: "1" # set to 2 if one click moves two steps
@@ -79,6 +80,8 @@ esphome:
         - lambda: |-
             id(g_ready) = true;
             ESP_LOGI("grocy", "MAC address: %s", get_mac_address_pretty().c_str());
+            if (std::string("${grocy_url}").back() == '/')
+              ESP_LOGW("grocy", "grocy_url ends with a /: take it off (requests go to //api/... now)");
             // saves still waiting for Grocy before the rocker went off, a restart, a crash or a power cut
             const size_t waiting = grocy::restore_queue();
             if (waiting) ESP_LOGI("grocy", "%u save(s) still waiting for Grocy", (unsigned) waiting);
@@ -208,8 +211,9 @@ time:
 http_request:
   # Requests run in the background: the unit keeps working while it waits for Grocy's answer.
   # Only the connection itself still holds it up, for up to this long when Grocy's machine
-  # can't be reached at all. Lookups and background requests use this timeout; saves wait
-  # longer (save_timeout above), so a slow Grocy isn't sent the same save twice.
+  # can't be reached at all. Lookups use this timeout, so a scan soon goes on without Grocy.
+  # Saves wait longer (save_timeout above), so a slow Grocy isn't sent the same save twice, and
+  # so do the requests nobody is waiting for (background_timeout_ms): they make way for a scan.
   timeout: 2s
   verify_ssl: false        # set true if Grocy is on https with a valid cert
   # The address of a request has to fit in here. The name search asks Grocy with a long one
@@ -304,6 +308,7 @@ globals:
   - { id: g_unsure_t,  type: uint32_t,    initial_value: "0" }   #   when it went out
   - { id: g_unsure_pid, type: int,        initial_value: "0" }   #   its product, if known
   - { id: g_unsure_cut, type: int64_t,    initial_value: "0" }   #   journal rows from this time on count (Grocy's clock)
+  - { id: g_unsure_n,  type: int,         initial_value: "0" }   #   how often the journal couldn't be read for it
   - { id: g_log_id,    type: int,         initial_value: "0" }   # highest journal row our own answered saves made
   - { id: g_going_off, type: bool,        initial_value: "false" } # rocker off: about to sleep
   # copies of Grocy's lists, for search that ignores accents, offline names and storage places
@@ -314,6 +319,8 @@ globals:
   - { id: g_cache_phase, type: int,       initial_value: "0" }   # 0 done · 1 places · 2 products · 3 barcodes
   - { id: g_cache_off, type: int,         initial_value: "0" }
   - { id: g_cache_t,   type: uint32_t,    initial_value: "0" }   # when the copy was last started (0 = never)
+  - { id: g_cache_fail, type: int,        initial_value: "0" }   # how often the page being copied got no answer
+  - { id: g_cache_wait, type: uint32_t,   initial_value: "0" }   # ... and when last: it's asked for again 10 s later (0 = no wait)
   # idle screen: what's due soon and what's running low
   - { id: g_due,       type: "std::vector<std::pair<int, std::string>>" }   # days left, name
   - { id: g_low,       type: std::vector<std::string> }
@@ -1308,17 +1315,21 @@ interval:
             }
           }
           // 4. copies of Grocy's lists (storage places, products, barcodes): at most every 30 min,
-          //    and only if Grocy's data changed since the last copy; a page a second
+          //    and only if Grocy's data changed since the last copy; a page a second. A page that
+          //    got no answer is asked for again 10 s later.
           if (id(g_cache_phase) == 0 && (id(g_cache_t) == 0 || now - id(g_cache_t) > 1800000UL) &&
               (!can_tell || id(g_db_now) != id(g_db_cache))) {
             id(g_cache_t) = now ? now : 1;
             id(g_cache_phase) = 1;
             id(g_cache_off) = 0;
+            id(g_cache_fail) = 0;
+            id(g_cache_wait) = 0;
             id(g_db_copying) = id(g_db_now);
             grocy::PVec<grocy::Product>().swap(grocy::new_products);
             grocy::PVec<grocy::Barcode>().swap(grocy::new_barcodes);
           }
-          if (id(g_cache_phase) != 0) id(cache_step).execute();
+          if (id(g_cache_phase) != 0 && (id(g_cache_wait) == 0 || now - id(g_cache_wait) >= 10000UL))
+            id(cache_step).execute();
 
 # ── Logic ────────────────────────────────────────────────────
 script:
@@ -1634,7 +1645,17 @@ script:
           id(g_status) = code;
           ESP_LOGI("scanner", "Scanned %s (mode %d)", code.c_str(), id(g_mode));
           id(wake).execute();
+          id(make_way).execute();
           id(lookup_or_offline).execute();
+
+  # Someone is waiting: drop a background request Grocy hasn't answered yet, so that theirs
+  # doesn't wait behind it (requests go out one at a time). It is asked again at a quiet moment.
+  - id: make_way
+    then:
+      - lambda: |-
+          if (id(cache_step).is_running()) id(cache_step).stop();
+          if (id(overview).is_running()) id(overview).stop();
+          if (id(changed).is_running()) id(changed).stop();
 
   # Grocy just failed (or there's no Wi-Fi): don't wait for it again, stage the item offline
   - id: lookup_or_offline
@@ -1939,6 +1960,7 @@ script:
           id(g_hit_page) = 0;
           id(g_search_msg) = "One press per letter: 6455 = milk";
           id(g_search_due) = 0;
+          id(make_way).execute();
           id(wake).execute();
 
   - id: close_search
@@ -2046,7 +2068,7 @@ script:
                   if (t != id(g_search_q) || !id(g_hit_ids).empty()) return;
                   const int sc = response->status_code;
                   if (sc != 200) {
-                    id(g_search_msg) = "Grocy error " + std::to_string(sc);
+                    id(g_search_msg) = grocy::no_answer(sc) ? std::string("No answer from Grocy") : "Grocy error " + std::to_string(sc);
                     ESP_LOGW("search", "Grocy answered %d", sc);
                   } else {
                     JsonDocument filter;                  // keep only id and name of each product
@@ -2431,14 +2453,23 @@ script:
           request_headers:
             GROCY-API-KEY: !secret grocy_reader__grocy_api_key
             Accept: application/json
+          timeout: ${background_timeout_ms}ms
           capture_response: true
           max_response_buffer_size: 1024
           on_response:
             then:
               - lambda: |-
+                  const int sc = response->status_code;
+                  if (grocy::try_later(sc) && id(g_unsure_n) < 3) {
+                    // Grocy isn't answering after all: the save stays in doubt until it does
+                    id(g_unsure_n) += 1;
+                    id(g_down) = true;
+                    id(g_down_t) = millis();
+                    return;
+                  }
                   id(g_down) = false;
                   std::string t;
-                  if (response->status_code == 200) {
+                  if (sc == 200) {
                     json::parse_json(body, [&t](JsonObject root) -> bool {
                       if (root["time_local_sqlite3"].is<const char*>()) t = root["time_local_sqlite3"].as<std::string>();
                       return true;
@@ -2446,8 +2477,7 @@ script:
                   }
                   const long long now_s = grocy::stamp_secs(t);
                   if (now_s < 0) {
-                    ESP_LOGW("grocy", "Can't check Grocy's journal (no time from Grocy, answer %d): sending the save again",
-                             response->status_code);
+                    ESP_LOGW("grocy", "Can't check Grocy's journal (no time from Grocy, answer %d): sending the save again", sc);
                     id(g_unsure_seq) = 0;
                     return;
                   }
@@ -2468,13 +2498,21 @@ script:
           request_headers:
             GROCY-API-KEY: !secret grocy_reader__grocy_api_key
             Accept: application/json
+          timeout: ${background_timeout_ms}ms
           capture_response: true
           max_response_buffer_size: 24576
           on_response:
             then:
               - lambda: |-
-                  id(g_down) = false;
                   const uint32_t seq = id(g_unsure_seq);
+                  if (seq != 0 && grocy::try_later(response->status_code) && id(g_unsure_n) < 3) {
+                    // Grocy isn't answering after all: the save stays in doubt until it does
+                    id(g_unsure_n) += 1;
+                    id(g_down) = true;
+                    id(g_down_t) = millis();
+                    return;
+                  }
+                  id(g_down) = false;
                   if (seq == 0 || grocy::queue.empty() || grocy::queue.front().seq != seq) { id(g_unsure_seq) = 0; return; }
                   const grocy::Save s = grocy::queue.front();
                   id(g_unsure_seq) = 0;                   // either way the question is settled
@@ -2688,7 +2726,10 @@ script:
                     // timeout, API key refused): keep it for later, as when Grocy can't be reached
                     id(g_down) = true;
                     id(g_down_t) = millis();
-                    ESP_LOGW("grocy", "Grocy answered %d to %s: kept for later", sc, grocy::describe(s).c_str());
+                    if (grocy::no_answer(sc))
+                      ESP_LOGW("grocy", "No answer from Grocy to %s within ${save_timeout}: kept for later", grocy::describe(s).c_str());
+                    else
+                      ESP_LOGW("grocy", "Grocy answered %d to %s: kept for later", sc, grocy::describe(s).c_str());
                     if (sc == 401 || sc == 403) ESP_LOGW("grocy", "Grocy refused the API key: check grocy_api_key");
                     uint32_t kept = s.seq;                // its number among the waiting saves (0 = not kept)
                     const int cur_pid = id(g_cur_pid);    // read now: enqueue may put the next scan on screen
@@ -2700,13 +2741,15 @@ script:
                       id(enqueue).execute();
                       kept = grocy::queue.size() > before ? grocy::queue.back().seq : 0;
                     }
-                    // A proxy in front of Grocy can say "error" or "timed out" for a save Grocy did
-                    // carry out: check the journal before sending it again.
-                    if (kept != 0 && (sc >= 500 || sc == 408)) {
+                    // No answer in time isn't "not received", and a proxy in front of Grocy can say
+                    // "error" or "timed out" for a save Grocy did carry out: check the journal
+                    // before sending it again.
+                    if (kept != 0 && (grocy::no_answer(sc) || sc >= 500 || sc == 408)) {
                       int pid = s.pid;
                       if (pid == 0) for (const auto &b : grocy::barcodes) if (b.code == s.code.c_str()) { pid = b.pid; break; }
                       if (pid == 0 && !fl) pid = cur_pid;
                       id(g_unsure_seq) = kept;
+                      id(g_unsure_n) = 0;
                       id(g_unsure_t) = id(g_send_t);
                       id(g_unsure_pid) = pid;
                     }
@@ -2778,6 +2821,7 @@ script:
                     if (pid == 0) for (const auto &b : grocy::barcodes) if (b.code == s.code.c_str()) { pid = b.pid; break; }
                     if (pid == 0 && !fl) pid = cur_pid;
                     id(g_unsure_seq) = kept;
+                    id(g_unsure_n) = 0;
                     id(g_unsure_t) = id(g_send_t);
                     id(g_unsure_pid) = pid;
                   }
@@ -2787,6 +2831,7 @@ script:
   - id: undo
     then:
       - lambda: |-
+          id(make_way).execute();
           id(g_undo_desc) = id(g_last_desc);
           id(g_undo_seq) = 0;
           id(g_undo_tx).clear();
@@ -2862,6 +2907,15 @@ script:
                           id(g_flash_ok) = true;
                           id(g_flash_until) = millis() + 900;
                           id(g_ov_due) = true;
+                        } else if (grocy::no_answer(sc)) {
+                          // it may have been undone all the same; a second D is harmless (Grocy
+                          // says so if it already was)
+                          id(g_down) = true;
+                          id(g_down_t) = millis();
+                          id(g_status) = "No answer from Grocy: check, or press D again";
+                          id(beep).execute("err:d=4,o=4,b=120:c");
+                          id(g_flash_ok) = false;
+                          id(g_flash_until) = millis() + 1500;
                         } else {
                           std::string msg = "Undo failed (error " + std::to_string(sc) + ")";
                           json::parse_json(body, [&msg](JsonObject root) -> bool {
@@ -2934,6 +2988,9 @@ script:
           request_headers:
             GROCY-API-KEY: !secret grocy_reader__grocy_api_key
             Accept: application/json
+          # patient while Grocy is answering; short when asking whether it's back, as the unit
+          # stands still for up to this long if Grocy's machine can't be reached at all
+          timeout: !lambda 'return id(g_down) ? 2000 : ${background_timeout_ms};'
           capture_response: true
           max_response_buffer_size: 512
           on_response:
@@ -2942,6 +2999,9 @@ script:
                   const int sc = response->status_code;
                   const uint32_t now = millis();
                   id(g_db_t) = now ? now : 1;
+                  // worth knowing when Grocy is close to the 2 s a lookup gets
+                  if (sc == 200 && response->duration_ms >= 1500)
+                    ESP_LOGW("grocy", "Grocy took %.1f s to answer a small question", response->duration_ms / 1000.0f);
                   if (sc == 200) {
                     std::string t;
                     json::parse_json(body, [&t](JsonObject root) -> bool {
@@ -2957,8 +3017,10 @@ script:
                     id(g_down) = false;
                     id(g_db_now).clear();
                   } else {
-                    // a server or proxy fault, or the API key refused: as good as unreachable
-                    ESP_LOGW("grocy", "Grocy answered %d: waiting for it", sc);
+                    // no answer in time, a server or proxy fault, or the API key refused: as good
+                    // as unreachable
+                    if (grocy::no_answer(sc)) ESP_LOGW("grocy", "No answer from Grocy in time: waiting for it");
+                    else ESP_LOGW("grocy", "Grocy answered %d: waiting for it", sc);
                     if (sc == 401 || sc == 403) ESP_LOGW("grocy", "Grocy refused the API key: check grocy_api_key");
                     id(g_down) = true;
                     id(g_down_t) = now;
@@ -2979,6 +3041,7 @@ script:
           request_headers:
             GROCY-API-KEY: !secret grocy_reader__grocy_api_key
             Accept: application/json
+          timeout: ${background_timeout_ms}ms
           # No capture_response: the lambda reads the reply itself, piece by piece, so it can
           # be any length (each entry carries the whole product, long description and all).
           # The unit is idle while this runs; a reply normally takes well under a second.
@@ -3065,19 +3128,33 @@ script:
           request_headers:
             GROCY-API-KEY: !secret grocy_reader__grocy_api_key
             Accept: application/json
+          timeout: ${background_timeout_ms}ms
           capture_response: true
           max_response_buffer_size: 49152
           on_response:
             then:
               - lambda: |-
                   const int ph = id(g_cache_phase);
-                  id(g_down) = false;
                   if (ph == 0) return;
-                  if (response->status_code != 200) {
-                    ESP_LOGW("grocy", "Copying Grocy's lists: Grocy answered %d (step %d)", response->status_code, ph);
-                    id(g_cache_phase) = 0;                // try again in 30 min
+                  const int sc = response->status_code;
+                  if (sc != 200) {
+                    // No answer in time, or a server fault: ask for the same page again in 10 s.
+                    // The copy is only dropped if that page fails 5 times running.
+                    id(g_cache_fail) += 1;
+                    if (grocy::try_later(sc) && id(g_cache_fail) < 5) {
+                      const uint32_t now = millis();
+                      id(g_cache_wait) = now ? now : 1;
+                      ESP_LOGW("grocy", "Copying Grocy's lists: answer %d at entry %d (step %d): asking again", sc,
+                               id(g_cache_off), ph);
+                      return;
+                    }
+                    ESP_LOGW("grocy", "Copying Grocy's lists: Grocy answered %d (step %d): starting over in 30 min", sc, ph);
+                    id(g_cache_phase) = 0;
                     return;
                   }
+                  id(g_down) = false;
+                  id(g_cache_fail) = 0;
+                  id(g_cache_wait) = 0;
                   auto as_int = [](JsonVariant v) -> int { return v.is<const char*>() ? atoi(v.as<const char*>()) : v.as<int>(); };
                   JsonDocument filter;
                   if (ph == 1) { filter[0]["id"] = true; filter[0]["name"] = true; filter[0]["is_freezer"] = true; }
@@ -3164,10 +3241,15 @@ script:
           on_error:
             then:
               - lambda: |-
+                  // Grocy can't be reached: the copy goes on from this page once it answers again,
+                  // and starts over only if the same page fails 5 times running
                   id(g_down) = true;
                   id(g_down_t) = millis();
-                  id(g_cache_phase) = 0;
-                  id(g_cache_t) = millis() - 1680000UL;   // try again in 2 minutes
+                  id(g_cache_fail) += 1;
+                  if (id(g_cache_fail) >= 5) {
+                    id(g_cache_phase) = 0;
+                    id(g_cache_t) = millis() - 1680000UL;   // try again in 2 minutes
+                  }
 
   - id: report_unreachable
     then:

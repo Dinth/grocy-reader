@@ -464,6 +464,14 @@ inline bool refused_for_good(int status) {
   return status >= 400 && status < 500 && status != 401 && status != 403 && status != 408 && status != 429;
 }
 
+// No answer at all: the request went out and nothing came back in time (ESPHome hands that to
+// on_response as status -1). Grocy may still have carried it out.
+inline bool no_answer(int status) { return status <= 0; }
+
+// Grocy, or a proxy in front of it, can't answer right now, but asking again may work: no
+// answer, a server fault, a timeout or a rate limit.
+inline bool try_later(int status) { return status <= 0 || status >= 500 || status == 408 || status == 429; }
+
 // "+2 Milk", "-1 Milk", "spoiled 1 Milk", "opened 1 Milk", "Milk: count 5"
 inline std::string describe(const Save &s) {
   switch (s.action) {
