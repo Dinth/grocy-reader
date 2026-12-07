@@ -1,5 +1,5 @@
 // Helpers for grocy-reader.yaml: pure functions, no ESPHome dependencies,
-// so they can be unit-tested on a PC (the RTC buffer at the end is ESP only).
+// so they can be unit-tested on a PC (the RTC buffer and the flash copy at the end are ESP only).
 #pragma once
 #include <algorithm>
 #include <cstdint>
@@ -13,6 +13,7 @@
 #ifdef ESP_PLATFORM
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
+#include "nvs.h"
 #endif
 
 namespace grocy {
@@ -136,6 +137,21 @@ inline std::string url_encode(const std::string &s) {
   return out;
 }
 
+// A time as Grocy writes it, "2026-12-07 20:14:42", in seconds on an even scale; -1 if it isn't
+// one. No time zones: only good for comparing two times from the same Grocy (its clock now,
+// from /api/system/time, and the time on a row of its stock journal).
+inline long long stamp_secs(const std::string &s) {
+  int y, mo, d, h, mi, se;
+  if (sscanf(s.c_str(), "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &se) != 6) return -1;
+  if (!valid_date(y, mo, d) || h < 0 || h > 23 || mi < 0 || mi > 59 || se < 0 || se > 60) return -1;
+  y -= mo <= 2;                                    // days since 1970-01-01, leap years and all
+  const long long era = y / 400;
+  const long long yoe = y - era * 400;
+  const long long doy = (153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  const long long days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+  return days * 86400 + h * 3600 + mi * 60 + se;
+}
+
 // Trim a UTF-8 string by one code point from the end.
 inline void pop_utf8(std::string &s) {
   while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0xC0) == 0x80) s.pop_back();
@@ -165,6 +181,27 @@ inline int eff_bb_days(int def_days, int freeze_days, int thaw_days, bool defaul
 }
 inline int eff_bb_days(int def_days, int freeze_days, bool default_is_freezer, bool to_freezer) {
   return eff_bb_days(def_days, freeze_days, 0, default_is_freezer, to_freezer);
+}
+
+// The most a consume or spoiled save can take, or (open) a "mark opened": what's in stock, or
+// what's still unopened. Grocy refuses more than that.
+inline float takeable(float stock, float opened, bool open) {
+  const float a = open ? stock - opened : stock;
+  return a < 0 ? 0 : a;
+}
+
+// A consume, a spoiled or an "opened" save for more than there is: Grocy would refuse it. Not
+// known while Grocy can't be reached, and not worked out for products weighed with their
+// container (tare weight), where the amount means something else. mode: 0 consume, 1 spoiled.
+inline bool lacking(bool known, bool tare, int mode, bool open, float qty, float stock, float opened) {
+  return known && !tare && (mode == 0 || mode == 1) && qty > takeable(stock, opened, open && mode == 0) + 0.0001f;
+}
+
+// Seconds an item waits on screen before it saves by itself: the auto-save delay, and longer
+// (twice that, at least 8 s) once a key has been pressed for it, as someone may still be typing.
+inline int save_delay_s(int auto_save_s, bool touched) {
+  if (!touched) return auto_save_s;
+  return auto_save_s * 2 > 8 ? auto_save_s * 2 : 8;
 }
 
 // ── Accent-free matching ─────────────────────────────────────
@@ -299,6 +336,112 @@ inline void sort_products(PVec<Product> &list) {
             [](const Product &a, const Product &b) { return a.key < b.key; });
 }
 
+// ── Finding a product with the keypad: one press per letter ──
+// The keys carry letters as on a phone (2 abc, 3 def ... 9 wxyz). What's typed is a row of keys,
+// "6455", and a name matches when one of its words starts with letters from those keys ("Milk").
+// 0 separates words, which can come in any order; a digit in a name is typed with its own key.
+
+// The key that types this character of a folded name; '0' for anything that separates words
+// (the digit 0 too), '?' for a letter fold() doesn't know, which no key types.
+inline char t9_key(unsigned char c) {
+  static const char L[] = "22233344455566677778889999";
+  if (c >= 'a' && c <= 'z') return L[c - 'a'];
+  if (c >= '1' && c <= '9') return (char) c;
+  return c >= 0x80 ? '?' : '0';
+}
+
+constexpr size_t T9_NONE = (size_t) -1;
+
+// Where a word that starts with these n keys begins in the (folded) name; T9_NONE if nowhere
+template <class S> inline size_t t9_find(const S &name, const char *keys, size_t n) {
+  for (size_t p = 0; p + n <= name.size(); p++) {
+    if (p > 0 && t9_key(name[p - 1]) != '0') continue;      // not the start of a word
+    size_t i = 0;
+    while (i < n && t9_key(name[p + i]) == keys[i]) i++;
+    if (i == n) return p;
+  }
+  return T9_NONE;
+}
+
+// How well a (folded) name matches the keys typed: -1 not at all, 0 the name starts with the
+// first word typed, 1 a later word of the name does. Every word typed has to match.
+template <class S> inline int t9_rank(const S &name, const std::string &keys) {
+  int rank = -1;
+  size_t i = 0;
+  while (i < keys.size()) {
+    if (keys[i] == '0') { i++; continue; }
+    size_t j = keys.find('0', i);
+    if (j == std::string::npos) j = keys.size();
+    const size_t p = t9_find(name, keys.data() + i, j - i);
+    if (p == T9_NONE) return -1;
+    if (rank < 0) rank = p == 0 ? 0 : 1;
+    i = j;
+  }
+  return rank;
+}
+
+// Up to max products matching the keys, best first, A-Z within each rank. Positions in the list.
+inline std::vector<size_t> find_products_t9(const PVec<Product> &list, const std::string &keys,
+                                            size_t max) {
+  std::vector<size_t> best[2];
+  for (size_t n = 0; n < list.size(); n++) {
+    const int r = t9_rank(list[n].key, keys);
+    if (r >= 0 && best[r].size() < max) best[r].push_back(n);
+  }
+  std::vector<size_t> out;
+  for (auto &b : best)
+    for (size_t n : b)
+      if (out.size() < max) out.push_back(n);
+  return out;
+}
+
+// What the keys typed so far spell in this (folded) name: "6455" in "milk" is "milk". A word
+// that isn't in the name stays as the keys that were pressed; 0 shows as a space.
+template <class S> inline std::string t9_echo(const S &name, const std::string &keys) {
+  std::string out;
+  size_t i = 0;
+  while (i < keys.size()) {
+    if (keys[i] == '0') { out += ' '; i++; continue; }
+    size_t j = keys.find('0', i);
+    if (j == std::string::npos) j = keys.size();
+    const size_t p = t9_find(name, keys.data() + i, j - i);
+    if (p == T9_NONE) out.append(keys, i, j - i);
+    else out.append(name.data() + p, j - i);
+    i = j;
+  }
+  return out;
+}
+
+// The same search as a regular expression for Grocy's API (query[]=name§...), for when the unit
+// has no copy of the product list yet or the product is newer than the copy. Grocy's matching
+// knows nothing of accents or capitals, so each key lists every letter it can stand for. Only
+// the first keys of the first word are used, as many as keep the encoded text within max_encoded
+// (the request's first line has to fit the HTTP client's send buffer); what Grocy finds is then
+// checked against all the keys with t9_rank. Grocy's filter takes no [ ], hence ( | ).
+inline std::string t9_regex(const std::string &keys, size_t max_encoded) {
+  static const char *const L[10] = {"", "", "abc", "def", "ghi", "jkl", "mno", "pqrs", "tuv", "wxyz"};
+  size_t i = 0;
+  while (i < keys.size() && keys[i] == '0') i++;
+  std::string out = "(^| |-)";
+  for (; i < keys.size() && keys[i] >= '1' && keys[i] <= '9'; i++) {
+    std::string part = "(";
+    part += keys[i];
+    for (const char *l = L[keys[i] - '0']; *l; l++) {
+      part += '|'; part += *l;
+      part += '|'; part += (char) (*l - 32);
+      for (unsigned cp = 0xC0; cp <= 0x17F; cp++) {         // the accented letters fold() knows
+        const char u[3] = {(char) (0xC0 | (cp >> 6)), (char) (0x80 | (cp & 0x3F)), 0};
+        const std::string f = fold(u);
+        if (f.size() == 1 && f[0] == *l) { part += '|'; part += u; }
+      }
+    }
+    part += ')';
+    if (url_encode(out + part).size() > max_encoded) break;
+    out += part;
+  }
+  return out;
+}
+
 // ── A save on its way to Grocy (kept in a queue while Grocy can't be reached) ──
 enum Action { CONSUME = 0, SPOILED = 1, PURCHASE = 2, OPEN = 3, INVENTORY = 4 };
 
@@ -389,7 +532,8 @@ inline std::vector<Save> unpack_saves(const std::string &txt) {
 }
 
 // Saves waiting for Grocy are copied to RTC memory each time the list changes. That memory
-// survives deep sleep (the rocker), a restart and a crash, but not a power cut.
+// survives deep sleep (the rocker), a restart and a crash, but not a power cut: for that there
+// is a second copy in flash (further down).
 constexpr size_t MAX_QUEUE = 30;           // most saves that can wait
 constexpr size_t RTC_QUEUE_BYTES = 3060;   // room for 30 saves with 40-byte names
 constexpr uint32_t RTC_QUEUE_MAGIC = 0x47525132;   // "GRQ2"
@@ -419,7 +563,50 @@ inline uint32_t next_seq = 1000;           // for Save::seq (the ones restored a
 inline Save sending;                       // the save on its way to Grocy (one at a time)
 inline bool sending_from_queue = false;    // ... and whether it came from the queue
 
-// Copy the queue to RTC memory.
+// The same text in flash (NVS), for a power cut. Written when the list changes, which only
+// happens while Grocy can't be reached, so the flash sees few writes. Each write takes a few
+// milliseconds. On a PC (tests) the "flash" is a string.
+#ifndef ESP_PLATFORM
+inline std::string fake_flash;
+#endif
+inline std::string flash_copy;             // what the flash holds, as far as known
+inline bool flash_known = false;           //   (not known until the first write or read)
+
+inline void flash_store(const std::string &t) {
+  if (flash_known && t == flash_copy) return;
+#ifdef ESP_PLATFORM
+  nvs_handle_t h;
+  if (nvs_open("grocy_reader", NVS_READWRITE, &h) != ESP_OK) return;
+  esp_err_t e = t.empty() ? nvs_erase_key(h, "queue") : nvs_set_blob(h, "queue", t.data(), t.size());
+  if (e == ESP_ERR_NVS_NOT_FOUND) e = ESP_OK;        // nothing there to erase
+  if (e == ESP_OK) e = nvs_commit(h);
+  nvs_close(h);
+  if (e != ESP_OK) { flash_known = false; return; }  // try again at the next change
+#else
+  fake_flash = t;
+#endif
+  flash_copy = t;
+  flash_known = true;
+}
+
+inline std::string flash_load() {
+  std::string t;
+#ifdef ESP_PLATFORM
+  nvs_handle_t h;
+  if (nvs_open("grocy_reader", NVS_READONLY, &h) != ESP_OK) return t;   // never written
+  size_t len = 0;
+  if (nvs_get_blob(h, "queue", nullptr, &len) == ESP_OK && len > 0 && len <= RTC_QUEUE_BYTES) {
+    t.resize(len);
+    if (nvs_get_blob(h, "queue", &t[0], &len) != ESP_OK) t.clear();
+  }
+  nvs_close(h);
+#else
+  t = fake_flash;
+#endif
+  return t;
+}
+
+// Copy the queue to RTC memory and to flash.
 inline void store_queue() {
   RtcQueue &r = rtc_queue;
   const std::string t = pack_saves(queue, sizeof(r.data));
@@ -427,17 +614,22 @@ inline void store_queue() {
   memcpy(r.data, t.data(), t.size());
   r.len = (uint32_t) t.size();
   r.sum = checksum(r.data, r.len);
-  r.magic = queue.empty() ? 0 : RTC_QUEUE_MAGIC;
+  r.magic = RTC_QUEUE_MAGIC;               // valid, also when it's empty: then the flash copy isn't asked
+  flash_store(t);
 }
 
 // At start-up: take back the saves that were waiting. Returns how many.
+// The RTC copy is the one to go by when it's intact (after the rocker, a restart or a crash).
+// After a power cut it's gone, and the flash copy is used.
 inline size_t restore_queue() {
   RtcQueue &r = rtc_queue;
+  flash_copy = flash_load();               // read once, so that flash is only written when it differs
+  flash_known = true;
   if (r.magic == RTC_QUEUE_MAGIC && r.len <= sizeof(r.data) && r.sum == checksum(r.data, r.len))
     queue = unpack_saves(std::string(r.data, r.len));
   else
-    queue.clear();
-  store_queue();                           // clears a garbled copy
+    queue = unpack_saves(flash_copy);
+  store_queue();                           // both copies now say the same (clears a garbled one)
   return queue.size();
 }
 

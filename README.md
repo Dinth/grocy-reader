@@ -17,13 +17,19 @@ mode, and a GROW GM861 scanner pointing down from the bottom edge.
 - **Scan and forget.** The product is looked up and shown with its current stock. If you don't
   touch anything it's saved after a few seconds.
 - **Or change the details first** on the keypad: amount, price per unit, best-before date
-  (`7` = in 7 days, `2510` = 25 Oct, `*` = never).
+  (`7` = in 7 days, `2510` = 25 Oct, `*` = never). It still saves by itself a few seconds after
+  your last key. Scanning the same item again adds one; the amount can also go first (`3`, scan).
+- **Buying starts from what Grocy knows**: the pack size stored with the barcode (or the
+  product's purchase unit) and the price paid last time.
 - **Mark as opened** instead of using it up (milk, jars), **pick the storage place** when buying
   (freezer gets the "after freezing" date), and **undo** the last save with one key.
-- **Items without a usable barcode** can be found by name. Type a few letters on the keypad,
-  old-phone style, and pick from the matches. Accents don't matter: `zol` finds "Żółty ser".
-- **Idle screen** shows what's due in the next few days and what's below its minimum stock.
-- **Grocy down?** Scans aren't lost: saves wait on the unit and go out when Grocy is back.
+- **Items without a usable barcode** can be found by name. Press the key each letter is on,
+  once (`6455` = milk), and pick from the matches. Accents don't matter: `965` finds "Żółty ser".
+- **Idle screen** shows the time, what's due in the next few days and what's below its minimum
+  stock.
+- **Grocy down?** Scans aren't lost: saves wait on the unit and go out when Grocy is back,
+  even after a power cut. A save that got no answer is checked against Grocy's stock journal
+  first, so a slow Grocy doesn't count it twice.
 - **Rocker switch on top** turns the whole thing off. The scanner loses power and the ESP goes
   into deep sleep; flick it back on and it's ready in a couple of seconds.
 - **Scanner mode** (detection or continuous, lamp on or only while reading) can be changed from

@@ -8,8 +8,11 @@
 #   Turn the knob to pick a mode: - consume, X spoiled, + purchase, and one more
 #   click past + for stock check (all three lights white).
 #   Scan something. It is looked up in Grocy and shown on screen, and saved
-#   after the auto-save delay unless you press a key first.
-#     number    amount (* = decimal point)
+#   after the auto-save delay. Each key starts the countdown again (and makes it
+#   longer), so "scan, 3, walk away" saves 3. Scanning the next item saves this one
+#   at once; scanning the same one again adds 1. "3" before the scan works too.
+#     number    amount (* = decimal point). Buying starts at the pack size Grocy has for
+#               the barcode (or one purchase unit) and at last time's price.
 #     A         price per unit (purchase only)
 #     B         purchase: best before (7 = in 7 days, 2510 = 25 Oct, 251026 = full date, * = never)
 #               consume: mark it opened instead of using it up
@@ -18,11 +21,16 @@
 #     D         delete a digit / leave the field / cancel the item
 #     # / knob  finish the field, then save
 #   Stock check: shows stock and best-before dates; type the real count and # to correct it.
-#   With nothing on screen: A (or tap) finds a product by name, typed phone-style
-#   (2 = abc, 3 = def ... 0 = space, pick with A/B/C); D undoes the last save (# confirms).
+#   With nothing on screen: A (or tap) finds a product by name, one key press per
+#   letter (6455 = milk, 0 = space, pick with A/B/C, * = more); D undoes the last save
+#   (# confirms).
 #   Long knob press cancels. Holding the knob 2-6 s with nothing on screen steps
 #   through the scanner modes; ~8 s reruns the scanner setup.
-#   If Grocy can't be reached, saves wait in memory ("3 waiting") and go out when it's back.
+#   Using more than Grocy has in stock is never saved by itself: # uses what there is.
+#   An item that can't save by itself and is left for 2 minutes is dropped, with a beep.
+#   If Grocy can't be reached, saves wait on the unit ("3 waiting") and go out when it's back.
+#   They survive the rocker being switched off, a restart and a power cut. A save that got
+#   no answer is looked for in Grocy's stock journal before it is sent again.
 #   Auto-save delay, screen sleep, beeps and the repeat-scan window are on the web page.
 #
 # Pins (all on the edge next to the port marked USB)
@@ -48,6 +56,9 @@ substitutions:
   dedupe_s: "3"            # repeat-scan window
   sleep_after_s: "120"
   due_soon_days: "3"       # idle screen: what's due within this many days
+  abandon_s: "120"         # an item that won't save by itself (waiting for #, a bad date, not enough in stock) is dropped after this long
+  save_timeout: "8s"       # how long a save may wait for Grocy's answer before it's kept for later
+  rocker_sleeps: "true"    # false: the unit stays awake with the rocker off (the debug build)
   scanner_baud: "9600"     # Scanner setup reports it if your scanner uses another speed
   enc_steps_per_click: "1" # set to 2 if one click moves two steps
   screen_rotation: "90"    # set to 270 if the picture is upside down
@@ -57,6 +68,7 @@ substitutions:
 esphome:
   name: ${name}
   friendly_name: ${friendly_name}
+  min_version: 2026.11.0   # requests to Grocy run in the background, saves have their own timeout
   on_boot:
     # Release the backlight pin held low through deep sleep, before the backlight output starts.
     - priority: 1000
@@ -67,7 +79,7 @@ esphome:
         - lambda: |-
             id(g_ready) = true;
             ESP_LOGI("grocy", "MAC address: %s", get_mac_address_pretty().c_str());
-            // saves still waiting for Grocy before the rocker went off, a restart or a crash
+            // saves still waiting for Grocy before the rocker went off, a restart, a crash or a power cut
             const size_t waiting = grocy::restore_queue();
             if (waiting) ESP_LOGI("grocy", "%u save(s) still waiting for Grocy", (unsigned) waiting);
         - light.turn_on:
@@ -80,6 +92,29 @@ esphome:
         # Rocker already off at start-up: go back to sleep (power_off waits 2 s and checks again)
         - script.execute: power_off
         - script.execute: scanner_auto_setup
+  # About to restart (no Wi-Fi for 15 minutes, a firmware update, a restart from the web page):
+  # what's on screen goes to the waiting saves, as when the rocker is switched off. Runs before
+  # anything else shuts down.
+  on_shutdown:
+    - priority: -200
+      then:
+        - lambda: |-
+            if (!id(g_ready)) return;
+            id(g_going_off) = true;               // from here on a save is kept for later, not sent
+            // the item on screen would have saved itself: keep it, as it stands (1 is not a key:
+            // it saves if what was typed is valid)
+            if (id(g_state) == 2 && id(g_scan_mode) != 3 && !id(g_hold) && id(auto_save_n).state > 0)
+              id(handle_key).execute(1);
+            // A save that's on its way to Grocy (an update drops the request, a forced restart
+            // still waits for the answer): keep it too. If the answer does come in before the
+            // restart it is taken off again, as it now counts as a waiting save being sent.
+            if (id(g_state) == 3 && !grocy::sending_from_queue && grocy::queue_has_room(grocy::sending)) {
+              grocy::queue_save(grocy::sending);
+              grocy::sending.seq = grocy::queue.back().seq;
+              grocy::sending_from_queue = true;
+            }
+            id(next_pending).execute();           // scans still waiting their turn
+            if (!grocy::queue.empty()) ESP_LOGI("grocy", "Restarting with %u save(s) waiting", (unsigned) grocy::queue.size());
 
 # Helper code (components/grocy_helpers/grocy_helpers.h), fetched from GitHub so this file works
 # on its own or as a remote package. Point it at your fork if you change the helpers.
@@ -121,6 +156,10 @@ api:
 
 ota:
   - platform: esphome
+    # Updates over Wi-Fi must be made with the API key above (and are encrypted with it), so not
+    # just anyone on the network can replace the firmware. A unit built with ESPHome 2026.9 or
+    # later already understands this; for an older one, see Setup in firmware/README.md.
+    encryption:
 
 wifi:
   ssid: !secret wifi_ssid
@@ -136,14 +175,18 @@ wifi:
   ap:
     ssid: Grocy Reader Fallback Hotspot
     password: !secret grocy_reader__ap_password
+  # Neither of these lights the screen: Wi-Fi comes and goes at night too. The message is there
+  # when someone next looks.
   on_connect:
     - lambda: |-
         if (id(g_state) == 0) id(g_status) = "Ready";
         id(g_down) = false;               // try Grocy again straight away
-    - script.execute: wake
+        id(g_dirty) = true;
   on_disconnect:
-    - lambda: 'id(g_status) = "Wi-Fi lost...";'
-    - script.execute: wake
+    # an item on screen keeps its own line (the countdown, what's being typed)
+    - lambda: |-
+        if (id(g_state) == 0) id(g_status) = "Wi-Fi lost...";
+        id(g_dirty) = true;
 
 captive_portal:
 
@@ -163,10 +206,15 @@ time:
     timezone: ${timezone}
 
 http_request:
-  # The unit freezes while it waits for Grocy. On a home network a reply takes well
-  # under a second; raise this if your Grocy is slow or far away.
+  # Requests run in the background: the unit keeps working while it waits for Grocy's answer.
+  # Only the connection itself still holds it up, for up to this long when Grocy's machine
+  # can't be reached at all. Lookups and background requests use this timeout; saves wait
+  # longer (save_timeout above), so a slow Grocy isn't sent the same save twice.
   timeout: 2s
   verify_ssl: false        # set true if Grocy is on https with a valid cert
+  # The address of a request has to fit in here. The name search asks Grocy with a long one
+  # (every letter each key can stand for), and a long QR code makes one too.
+  buffer_size_tx: 2048
 
 globals:
   - { id: g_rocker_ms, type: uint32_t, restore_value: no, initial_value: '0' }   # when the rocker last moved
@@ -178,16 +226,14 @@ globals:
   - { id: g_code,      type: std::string }
   # find a product by name (for items without a readable barcode)
   - { id: g_pid,        type: int,         initial_value: "0" }   # >0: staged item picked by name (Grocy product id)
-  - { id: g_query,      type: std::string }                       # text typed on the touch keyboard
-  - { id: g_search_q,   type: std::string }                       # text the running search is for
+  - { id: g_query,      type: std::string }                       # keys pressed so far, one per letter (0 = space)
+  - { id: g_search_q,   type: std::string }                       # keys the search that asks Grocy is for
   - { id: g_search_msg, type: std::string }                       # "Searching...", "No product matches", ...
-  - { id: g_search_due, type: uint32_t,    initial_value: "0" }   # when to search (0 = nothing to do)
+  - { id: g_search_due, type: uint32_t,    initial_value: "0" }   # when to ask Grocy (0 = nothing to ask)
   - { id: g_hit_ids,    type: std::vector<int> }
   - { id: g_hit_names,  type: std::vector<std::string> }
-  - { id: g_mt_key,     type: int,         initial_value: "-1" }  # phone-style typing: last letter key
-  - { id: g_mt_idx,     type: int,         initial_value: "0" }   #   which of its letters is showing
-  - { id: g_mt_t,       type: uint32_t,    initial_value: "0" }   #   when it was pressed
-  - { id: g_pending,   type: std::string }                        # a scan waiting its turn
+  - { id: g_hit_page,   type: int,         initial_value: "0" }   # which three of the matches are showing
+  - { id: g_pending,   type: std::vector<std::string> }           # scans waiting their turn, oldest first
   - { id: g_name,      type: std::string, initial_value: '"Scan an item"' }
   - { id: g_status,    type: std::string, initial_value: '"Starting..."' }
   - { id: g_stock,     type: float,       initial_value: "0" }
@@ -201,6 +247,13 @@ globals:
   - { id: g_frz_days,  type: int,         initial_value: "0" }   # best-before days after freezing
   - { id: g_thaw_days, type: int,         initial_value: "0" }   # best-before days after thawing
   - { id: g_cut,       type: bool,        initial_value: "false" } # Grocy's product answer was too long to read in full
+  - { id: g_tare,      type: bool,        initial_value: "false" } # weighed with its container: amounts mean something else
+  # buying: what one scan of this item adds, in stock units (the amount on the barcode, or one
+  # purchase unit), and what it cost per stock unit last time (<0 = not known)
+  - { id: g_step,      type: float,       initial_value: "1" }
+  - { id: g_last_price, type: float,      initial_value: "-1" }
+  - { id: g_qu_stock,  type: int,         initial_value: "0" }   # the product's stock unit
+  - { id: g_conv_qu,   type: int,         initial_value: "0" }   # the barcode's unit, when Grocy has to say how many stock units it is
   - { id: g_def_loc,   type: int,         initial_value: "0" }   # product's default location
   - { id: g_def_frz,   type: bool,        initial_value: "false" } #   ... is a freezer
   - { id: g_def_loc_name, type: std::string }
@@ -214,10 +267,15 @@ globals:
   - { id: g_open,      type: bool,        initial_value: "false" } # consume: mark opened instead
   - { id: g_field,     type: int,         initial_value: "0" }   # 0 none · 1 price · 2 date · 3 qty
   - { id: g_entry,     type: std::string }
-  - { id: g_touched,   type: bool,        initial_value: "false" }
-  - { id: g_stage_t,   type: uint32_t,    initial_value: "0" }
+  - { id: g_touched,   type: bool,        initial_value: "false" } # a key or the knob was used for this item
+  - { id: g_stage_t,   type: uint32_t,    initial_value: "0" }   # start of the countdown to saving by itself (each key restarts it)
+  - { id: g_hold,      type: bool,        initial_value: "false" } # what was typed isn't valid: no saving by itself until a key
+  # an amount typed before the scan ("3", then scan)
+  - { id: g_pre,       type: std::string }
+  - { id: g_pre_t,     type: uint32_t,    initial_value: "0" }
   # housekeeping
-  - { id: g_last_time, type: uint32_t,    initial_value: "0" }
+  - { id: g_last_time, type: uint32_t,    initial_value: "0" }   # when the last result came up (the overview follows 15 s later)
+  - { id: g_seen_t,    type: uint32_t,    initial_value: "0" }   # when the scanner last read a barcode (repeat-scan window)
   # undo, and saves waiting for Grocy (the queue and the save being sent are grocy::queue and
   # grocy::sending in the header: ESPHome globals can't have the header's types)
   - { id: g_last_tx,   type: std::string }                        # Grocy transaction id of the last save
@@ -226,11 +284,27 @@ globals:
   - { id: g_undo_until, type: uint32_t,   initial_value: "0" }   # "Undo ...? # = yes" showing until then
   - { id: g_down,      type: bool,        initial_value: "false" } # Grocy didn't answer last time
   - { id: g_down_t,    type: uint32_t,    initial_value: "0" }
+  - { id: g_down_n,    type: int,         initial_value: "0" }   # how often asking Grocy "are you back?" has failed in a row
+  # when Grocy's data last changed, as Grocy tells it ("" = not known); asked once a minute
+  - { id: g_db_now,    type: std::string }
+  - { id: g_db_t,      type: uint32_t,    initial_value: "0" }   #   when it was last asked (0 = never)
+  - { id: g_db_ov,     type: std::string }                        #   what it said when the overview was fetched
+  - { id: g_db_cache,  type: std::string }                        #   ... and when the lists were copied
+  - { id: g_db_copying, type: std::string }                       #   ... and when the copy now running started
   - { id: g_undo_seq,  type: uint32_t,    initial_value: "0" }   # Undo is waiting for Grocy's answer to this queued save
   - { id: g_undo_tx,   type: std::string }                        #   Grocy transaction id to undo
   - { id: g_undo_desc, type: std::string }                        #   "+1 Milk"
   - { id: g_bg_msg,    type: std::string }                        # waiting save(s) Grocy refused while the unit was in use
   - { id: g_bg_n,      type: int,         initial_value: "0" }   #   how many
+  - { id: g_sent_n,    type: int,         initial_value: "0" }   # waiting saves sent in this run (one message at the end)
+  # A save that got no answer may have reached Grocy all the same. Before it is sent again,
+  # Grocy's stock journal is checked for it (scripts verify and verify_log).
+  - { id: g_send_t,    type: uint32_t,    initial_value: "0" }   # when the save being sent went out
+  - { id: g_unsure_seq, type: uint32_t,   initial_value: "0" }   # the waiting save that may have arrived (0 = none)
+  - { id: g_unsure_t,  type: uint32_t,    initial_value: "0" }   #   when it went out
+  - { id: g_unsure_pid, type: int,        initial_value: "0" }   #   its product, if known
+  - { id: g_unsure_cut, type: int64_t,    initial_value: "0" }   #   journal rows from this time on count (Grocy's clock)
+  - { id: g_log_id,    type: int,         initial_value: "0" }   # highest journal row our own answered saves made
   - { id: g_going_off, type: bool,        initial_value: "false" } # rocker off: about to sleep
   # copies of Grocy's lists, for search that ignores accents, offline names and storage places
   # (the products and barcodes are grocy::products / grocy::barcodes in the header, kept in PSRAM)
@@ -245,6 +319,10 @@ globals:
   - { id: g_low,       type: std::vector<std::string> }
   - { id: g_ov_ok,     type: bool,        initial_value: "false" }
   - { id: g_ov_t,      type: uint32_t,    initial_value: "0" }
+  - { id: g_ov_day,    type: int,         initial_value: "-1" }  # day of the year the overview was worked out for
+  - { id: g_ov_at,     type: uint32_t,    initial_value: "0" }   # clock time it was fetched (shown when Grocy can't be reached)
+  - { id: g_min,       type: int,         initial_value: "-1" }  # minute of the day the clock in the top bar shows
+  - { id: g_ov_fail,   type: bool,        initial_value: "false" } # the last try gave nothing usable: next one in 5 min
   - { id: g_ov_due,    type: bool,        initial_value: "true" } # refresh at the next quiet moment
   - { id: g_dash,      type: bool,        initial_value: "false" } # the idle overview is on screen
   - { id: g_idle_t,    type: uint32_t,    initial_value: "0" }   # last key message on the idle screen
@@ -252,6 +330,8 @@ globals:
   - { id: g_disp_on,   type: bool,        initial_value: "true" }
   - { id: g_ready,     type: bool,        initial_value: "false" }
   - { id: g_dirty,     type: bool,        initial_value: "false" }  # screen needs a redraw (done by the 60 ms interval)
+  - { id: g_hint_dirty, type: bool,       initial_value: "false" }  # only the yellow line of a staged item changed
+  - { id: g_hint_only, type: bool,        initial_value: "false" }  #   ... and this redraw is for that line alone
   - { id: g_flash_until, type: uint32_t,  initial_value: "0" }
   - { id: g_flash_ok,  type: bool,        initial_value: "true" }
   - { id: g_cfg_wait,  type: int,         initial_value: "0" }   # 0x100 probing · 0x0D reading output setting
@@ -277,6 +357,7 @@ uart:
     direction: RX
     dummy_receiver: true
     after:
+      bytes: 512           # a barcode longer than this arrives in pieces (the default, 150, cuts long QR codes in two)
       delimiter: "\r"
       timeout: 100ms
     sequence:
@@ -336,27 +417,50 @@ uart:
           uint32_t now = millis();
           // Continuous mode reads a barcode over and over while it stays in view: ignore repeats
           // until it has been out of view for the repeat-scan window (each repeat restarts the wait).
-          // Also ignored while that barcode is still being looked up (the lookup can stall the
-          // board for up to 2 s, and the reads queued meanwhile must not start it again).
+          // The window runs from the last time the scanner read it, not from the last thing shown
+          // on screen: a save, a cancel or a message must not make the next scan of it disappear.
+          // Also ignored while that barcode is still being looked up, or already waiting its turn.
           const uint32_t window = (uint32_t) (id(dedupe_n).state * 1000);
-          if (code == id(g_code) && (id(g_state) == 1 || (now - id(g_last_time)) < window)) { id(g_last_time) = now; return; }
+          const bool recent = (now - id(g_seen_t)) < window;
+          id(g_seen_t) = now ? now : 1;
+          auto &pending = id(g_pending);
+          if (code == id(g_code) && pending.empty() && (id(g_state) == 1 || recent)) return;
+          if (!pending.empty() && pending.back() == code) return;
           id(g_last_time) = now;
           id(last_barcode).publish_state(code);
           id(wake).execute();
           id(g_undo_until) = 0;                 // a scan answers "undo?" with no
 
+          // a scan that has to wait its turn (a few can wait; the 500 ms interval and each
+          // finished item take the next one)
+          auto wait_turn = [&]() {
+            if (pending.size() < 8) pending.push_back(code);
+            else ESP_LOGW("scanner", "Too many scans waiting: %s dropped", code.c_str());
+          };
           int st = id(g_state);
           if (st == 4) { id(g_state) = 0; st = 0; }   // a scan while searching by name: take the scan
+          const bool checking = id(g_scan_mode) == 3;
           if (st == 0) {
             id(begin_scan).execute(code);
-          } else if (st == 2 && !id(g_touched)) {
-            id(g_pending) = code;          // save the staged item first, then this one
+          } else if (st == 2 && !checking && id(g_pid) == 0 && code == id(g_code)) {
+            // the item on screen, scanned again (it was out of view for the repeat-scan window): one more
+            id(handle_key).execute(2);
+          } else if (st == 2 && checking && !id(g_touched)) {
+            wait_turn();                   // put the stock check away, then this one
             id(commit).execute();
+          } else if (st == 2 && !checking && !id(g_hold)) {
+            // Scanning the next item says "that one's fine": save it as it stands, then this one.
+            // If what's typed for it isn't valid it stays, with the reason on screen.
+            id(handle_key).execute(3);
+            if (id(g_state) != 2) {
+              wait_turn();
+              id(next_pending).execute();
+            }
           } else if (st == 2) {
             id(g_status) = "Press # or D first";
             id(beep).execute("err:d=8,o=5,b=180:c,p,c");
           } else {
-            id(g_pending) = code;          // busy talking to Grocy
+            wait_turn();                   // busy talking to Grocy
           }
 
 # ── Keypad (on the PCF8574) ──────────────────────────────────
@@ -713,9 +817,13 @@ display:
     spi_mode: MODE0
     invert_colors: true      # IPS panel. If colours look like a photo negative, set false
     rotation: ${screen_rotation}
-    # With the PSRAM the whole frame is drawn in memory, then sent in one go.
-    # Redrawn only when something changes (the scripts call update()).
+    # With the PSRAM the whole frame is kept in memory, and only the part that was drawn on is
+    # sent to the screen. Redrawn only when something changes (the 60 ms interval calls update()).
+    # A whole frame takes over a tenth of a second to send, and nothing else runs meanwhile, so
+    # the things that change most often (the countdown, what's being typed) redraw one line only.
+    # That is why the screen isn't cleared by itself: the lambda does it for a whole redraw.
     update_interval: never
+    auto_clear_enabled: false
     lambda: |-
       static const char *const MODES[] = {"CONSUME", "SPOILED", "PURCHASE", "STOCK CHECK"};
       static const Color BAR[4] = {Color(0, 140, 60), Color(215, 105, 0), Color(0, 95, 210), Color(110, 70, 170)};
@@ -726,18 +834,6 @@ display:
       const int st = id(g_state);
       const int mode = (st == 2 || st == 3) ? id(g_scan_mode) : id(g_mode);
       const size_t waiting = grocy::queue.size();
-
-      // header bar, coloured like the mode light
-      if (!id(scanner_power).state && st == 0) {
-        it.filled_rectangle(0, 0, W, 56, C_DARK);
-        it.print(W / 2, 28, id(f_hdr), C_GREY, TextAlign::CENTER, "SCANNER OFF");
-      } else {
-        it.filled_rectangle(0, 0, W, 56, BAR[mode]);
-        it.print(W / 2, 28, id(f_hdr), C_WHITE, TextAlign::CENTER, MODES[mode]);
-      }
-      // saves waiting for Grocy
-      if (waiting && st != 4)
-        it.print(W - M, 28, id(f_small), C_YELLOW, TextAlign::CENTER_RIGHT, (std::to_string(waiting) + " waiting").c_str());
 
       auto width_of = [&](const std::string &s, font::Font *f) -> int {
         int x1, y1, w, h;
@@ -769,36 +865,118 @@ display:
         it.filled_rectangle(0, H - 44, W, 44, C_DARK);
         it.print(W / 2, H - 22, id(f_small), C_WHITE, TextAlign::CENTER, text);
       };
+      // the yellow line of a staged item: a message, what's being typed, the countdown, or what to
+      // press. `right` gets the countdown when it goes at the end of the line instead.
+      const int HINT_Y = 206, HINT_H = 34;
+      auto hint_text = [&](std::string &right) -> std::string {
+        if (st == 3) return "Saving...";
+        if (!id(g_status).empty()) return id(g_status);            // e.g. "Bad date"
+        if (mode == 3) {                                            // stock check
+          if (id(g_field) == 3) return "Real count: " + id(g_entry) + "_";
+          if (id(g_qty) != id(g_stock)) return "Set to " + grocy::num(id(g_qty)) + "?   # = save";
+          return "Wrong? Type the real count";
+        }
+        static const char *const FIELDS[] = {"", "Price ${currency}", "Date", "Qty"};
+        const int as = (int) id(auto_save_n).state;
+        // more than there is: Grocy would refuse it, so it waits for a key
+        const float avail = grocy::takeable(id(g_stock), id(g_opened), id(g_open));
+        const bool lacking = grocy::lacking(id(g_known), id(g_tare), mode, id(g_open), id(g_qty), id(g_stock), id(g_opened));
+        std::string left_s;                                         // until it saves by itself (as in the 500 ms interval)
+        if (as > 0 && !id(g_hold) && !lacking && !(id(g_field) != 0 && id(g_entry).empty())) {
+          const int left = grocy::save_delay_s(as, id(g_touched)) - (int) ((millis() - id(g_stage_t)) / 1000);
+          left_s = std::to_string(left < 0 ? 0 : left) + " s";
+        }
+        if (id(g_field) != 0) {
+          const std::string shown = id(g_field) == 2 ? grocy::pretty_entry_date(id(g_entry)) : id(g_entry);
+          std::string h = std::string(FIELDS[id(g_field)]) + ": " + shown + "_";
+          if (id(g_field) == 2 && id(g_entry).empty()) h += "   (* = never)";
+          if (!left_s.empty()) right = "saves in " + left_s;
+          return h;
+        }
+        if (lacking) {
+          if (avail <= 0) return std::string(id(g_open) ? "None unopened" : "Not in stock") + "   D = cancel";
+          return "Only " + grocy::num(avail) + (id(g_open) ? " unopened   # = open " : " in stock   # = use ") + grocy::num(avail);
+        }
+        if (!left_s.empty())
+          return "Saving in " + left_s + (id(g_touched) ? "   (# = now)" : "   (type a number = amount)");
+        return "# or push the knob to save";
+      };
+      auto draw_hint = [&]() {
+        std::string right;
+        const std::string left = hint_text(right);
+        int room = W - 2 * M;
+        if (!right.empty()) {
+          it.print(W - M, HINT_Y, id(f_info), C_GREY, TextAlign::TOP_RIGHT, right.c_str());
+          room -= width_of(right, id(f_info)) + 16;
+        }
+        it.print(M, HINT_Y, id(f_info), C_YELLOW, fit_w(left, id(f_info), room).c_str());
+      };
+
+      // only the yellow line changed: redraw that strip and leave the rest of the frame as it is
+      if (id(g_hint_only) && st == 2) {
+        it.filled_rectangle(0, HINT_Y, W, HINT_H, Color::BLACK);
+        draw_hint();
+        return;
+      }
+      it.fill(Color::BLACK);
+
+      // header bar, coloured like the mode light (the name search has its own, smaller one)
+      if (st != 4) {
+        if (!id(scanner_power).state && st == 0) {
+          it.filled_rectangle(0, 0, W, 56, C_DARK);
+          it.print(W / 2, 28, id(f_hdr), C_GREY, TextAlign::CENTER, "SCANNER OFF");
+        } else {
+          it.filled_rectangle(0, 0, W, 56, BAR[mode]);
+          it.print(W / 2, 28, id(f_hdr), C_WHITE, TextAlign::CENTER, MODES[mode]);
+        }
+        // saves waiting for Grocy
+        if (waiting)
+          it.print(W - M, 28, id(f_small), C_YELLOW, TextAlign::CENTER_RIGHT, (std::to_string(waiting) + " waiting").c_str());
+        // the time, while nothing is on screen (the 500 ms interval redraws when the minute changes)
+        if (st == 0) {
+          const auto t = id(sntp_clock).now();
+          if (t.is_valid()) it.printf(M, 28, id(f_small), C_WHITE, TextAlign::CENTER_LEFT, "%02d:%02d", t.hour, t.minute);
+        }
+      }
 
       if (st == 4) {
-        // ── find by name: search line, 3 results, touch keyboard ──
-        it.fill(Color::BLACK);
+        // ── find by name: what's typed, 3 of the matches, key map ──
         it.filled_rectangle(0, 0, W, 44, BAR[id(g_mode)]);
         it.print(W - M, 22, id(f_small), C_WHITE, TextAlign::CENTER_RIGHT, MODES[id(g_mode)]);
-        const std::string q = id(g_query).empty() ? std::string("Find: _") : id(g_query) + "_";
-        it.print(M, 22, id(f_info), C_WHITE, TextAlign::CENTER_LEFT, q.c_str());
         const auto &hits = id(g_hit_names);
-        for (size_t n = 0; n < hits.size() && n < 3; n++) {
+        // One key per letter was pressed: show the letters those keys stand for in the first
+        // match, and the keys themselves while nothing matches.
+        std::string q = id(g_query);
+        if (!hits.empty()) q = grocy::t9_echo(grocy::fold(hits[0]), q);
+        else for (char &c : q) if (c == '0') c = ' ';
+        it.print(M, 22, id(f_info), C_WHITE, TextAlign::CENTER_LEFT,
+                 (id(g_query).empty() ? std::string("Find: _") : q + "_").c_str());
+        const size_t first = (size_t) id(g_hit_page) * 3;
+        for (size_t n = 0; n < 3 && first + n < hits.size(); n++) {
           const int y0 = 44 + (int) n * 44;
           if (n > 0) it.horizontal_line(M, y0, W - 2 * M, C_DARK);
-          std::string row = std::string(1, (char) ('A' + n)) + "  " + hits[n];   // A B C = the keys that pick it
+          std::string row = std::string(1, (char) ('A' + n)) + "  " + hits[first + n];   // A B C = the keys that pick it
           it.print(M, y0 + 22, id(f_info), C_WHITE, TextAlign::CENTER_LEFT, fit(row, id(f_info)).c_str());
         }
-        if (!id(g_search_msg).empty())
-          it.print(W / 2, hits.empty() ? 110 : 168, hits.empty() ? id(f_info) : id(f_small), C_GREY,
-                   hits.empty() ? TextAlign::CENTER : TextAlign::BOTTOM_CENTER, id(g_search_msg).c_str());
+        if (hits.empty() && !id(g_search_msg).empty())
+          it.print(W / 2, 110, id(f_info), C_GREY, TextAlign::CENTER, id(g_search_msg).c_str());
         // map of the keypad (laid out like the real keys; tapping a box works too)
         static const char *const KMAP[16] = {
             "1",       "2 abc", "3 def",  "A pick 1",
             "4 ghi",   "5 jkl", "6 mno",  "B pick 2",
             "7 pqrs",  "8 tuv", "9 wxyz", "C pick 3",
             "*",       "0 space", "# OK", "D del"};
+        const int pages = ((int) hits.size() + 2) / 3;
+        const std::string more = pages > 1
+            ? "* more " + std::to_string(id(g_hit_page) + 1) + "/" + std::to_string(pages) : std::string("*");
         for (int r = 0; r < 4; r++) {
           for (int c = 0; c < 4; c++) {
             const int x0 = c * 120, y0 = 176 + r * 36;
+            const bool star = r == 3 && c == 0;
             it.filled_rectangle(x0 + 2, y0 + 2, 116, 32, C_DARK);
-            it.print(x0 + 60, y0 + 18, id(f_small), c == 3 || (r == 3 && c == 2) ? C_YELLOW : C_WHITE,
-                     TextAlign::CENTER, KMAP[r * 4 + c]);
+            it.print(x0 + 60, y0 + 18, id(f_small),
+                     c == 3 || (r == 3 && c == 2) || (star && pages > 1) ? C_YELLOW : C_WHITE,
+                     TextAlign::CENTER, star ? more.c_str() : KMAP[r * 4 + c]);
           }
         }
         return;
@@ -837,8 +1015,24 @@ display:
           }
           it.print(X2, y, id(f_small), C_WHITE, fit_w(low[n], id(f_small), CW).c_str());
         }
-        if (!id(g_status).empty() && id(g_status) != "Ready")
-          it.print(M, H - 66, id(f_small), C_YELLOW, fit(id(g_status), id(f_small)).c_str());
+        // the last message, or, while Grocy can't be reached, how old these two lists are
+        std::string note = id(g_status) == "Ready" ? std::string() : id(g_status);
+        const bool no_wifi = !wifi::global_wifi_component->is_connected();
+        if (no_wifi || id(g_down)) {
+          note = no_wifi ? "No Wi-Fi" : "Grocy unreachable";
+          if (id(g_ov_at) != 0) {
+            const ESPTime at = ESPTime::from_epoch_local((time_t) id(g_ov_at));
+            const auto t = id(sntp_clock).now();
+            char b[40];
+            if (t.is_valid() && t.day_of_year == at.day_of_year && t.year == at.year)
+              snprintf(b, sizeof b, ": this is from %02d:%02d", at.hour, at.minute);
+            else
+              snprintf(b, sizeof b, ": this is from %02d/%02d %02d:%02d", at.day_of_month, at.month, at.hour, at.minute);
+            note += b;
+          }
+        }
+        if (!note.empty())
+          it.print(M, H - 66, id(f_small), C_YELLOW, fit(note, id(f_small)).c_str());
         legend("Knob: mode     A or tap: find     D: undo");
         return;
       }
@@ -857,13 +1051,7 @@ display:
                          : id(g_entries_due) ? std::string("Best before: loading...")
                          : id(g_entries).empty() ? std::string("") : "Best before  " + id(g_entries);
         it.print(M, 183, id(f_small), C_GREY, fit(bb, id(f_small)).c_str());
-        std::string hint;
-        if (st == 3) hint = "Saving...";
-        else if (!id(g_status).empty()) hint = id(g_status);
-        else if (id(g_field) == 3) hint = "Real count: " + id(g_entry) + "_";
-        else if (id(g_qty) != id(g_stock)) hint = "Set to " + grocy::num(id(g_qty)) + "?   # = save";
-        else hint = "Wrong? Type the real count";
-        it.print(M, 206, id(f_info), C_YELLOW, fit(hint, id(f_info)).c_str());
+        draw_hint();
         if (!id(g_def_loc_name).empty())
           it.print(M, 240, id(f_small), C_GREY, fit("Kept in " + id(g_def_loc_name), id(f_small)).c_str());
         legend("0-9 Real count     D Del / close     # OK");
@@ -913,24 +1101,7 @@ display:
           it.print(M, 183, id(f_small), after < 0 ? C_YELLOW : C_GREY, fit(sl, id(f_small)).c_str());
         }
 
-        std::string hint;
-        static const char *const FIELDS[] = {"", "Price ${currency}", "Date", "Qty"};
-        const int as = (int) id(auto_save_n).state;
-        if (st == 3) {
-          hint = "Saving...";
-        } else if (!id(g_status).empty()) {
-          hint = id(g_status);                     // e.g. "Bad date"
-        } else if (id(g_field) != 0) {
-          std::string shown = id(g_field) == 2 ? grocy::pretty_entry_date(id(g_entry)) : id(g_entry);
-          hint = std::string(FIELDS[id(g_field)]) + ": " + shown + "_";
-          if (id(g_field) == 2 && id(g_entry).empty()) hint += "   (* = never)";
-        } else if (!id(g_touched) && as > 0) {
-          int left = as - (int) ((millis() - id(g_stage_t)) / 1000);
-          hint = "Saving in " + std::to_string(left < 0 ? 0 : left) + " s   (type a number = amount)";
-        } else {
-          hint = "# or push the knob to save";
-        }
-        it.print(M, 206, id(f_info), C_YELLOW, fit(hint, id(f_info)).c_str());
+        draw_hint();
         if (mode == 2 && !loc_name.empty())
           it.print(M, 240, id(f_small), loc_frz ? C_YELLOW : C_GREY,
                    fit("Goes to " + loc_name + (id(g_loc_ids).size() > 1 ? "     (* = change)" : ""), id(f_small)).c_str());
@@ -945,7 +1116,8 @@ display:
       legend("Knob: mode     A or tap: find     D: undo");
 
 interval:
-  # name search: run it once typing pauses
+  # name search: the unit's own copy of the product list had nothing (see search_now), so ask
+  # Grocy once typing pauses
   - interval: 100ms
     then:
       - if:
@@ -954,29 +1126,8 @@ interval:
               return id(g_state) == 4 && id(g_search_due) != 0 &&
                      (int32_t) (millis() - id(g_search_due)) >= 0 && !id(name_search).is_running();
           then:
-            - lambda: |-
-                id(g_search_due) = 0;
-                // Search the copy of Grocy's product list first: instant, and it ignores accents
-                // ("zol" finds "Żółty ser"). Ask Grocy only if the copy isn't there or has nothing
-                // (a product added since the copy was made).
-                std::string t = id(g_query);
-                while (!t.empty() && t.back() == ' ') t.pop_back();
-                if (!grocy::products.empty()) {
-                  const auto idx = grocy::find_products(grocy::products, t, 3);
-                  if (!idx.empty()) {
-                    id(g_search_q) = t;
-                    id(g_hit_ids).clear();
-                    id(g_hit_names).clear();
-                    for (size_t n : idx) {
-                      id(g_hit_ids).push_back(grocy::products[n].id);
-                      id(g_hit_names).push_back(grocy::products[n].str());
-                    }
-                    id(g_search_msg).clear();
-                    id(g_dirty) = true;
-                    return;
-                  }
-                }
-                id(name_search).execute();
+            - lambda: 'id(g_search_due) = 0;'
+            - script.execute: name_search
       # stock check: load the best-before dates once the item is on screen
       - if:
           condition:
@@ -984,13 +1135,22 @@ interval:
           then:
             - script.execute: stock_entries
 
-  # Redraw the screen at most every 60 ms, and only when something changed.
+  # Redraw the screen at most every 60 ms, and only when something changed: the whole frame,
+  # or just the yellow line of a staged item when nothing else did.
   - interval: 60ms
     then:
       - lambda: |-
-          if (id(g_dirty) && id(g_ready) && !id(screen).is_failed()) {
+          if (!id(g_ready) || id(screen).is_failed()) return;
+          if (id(g_dirty)) {
             id(g_dirty) = false;
+            id(g_hint_dirty) = false;
+            id(g_hint_only) = false;
             id(screen).update();
+          } else if (id(g_hint_dirty)) {
+            id(g_hint_dirty) = false;
+            id(g_hint_only) = true;
+            id(screen).update();
+            id(g_hint_only) = false;
           }
 
   - interval: 500ms
@@ -999,10 +1159,43 @@ interval:
           const uint32_t now = millis();
           const int as = (int) id(auto_save_n).state;
           const bool checking = id(g_state) == 2 && id(g_scan_mode) == 3;
-          // auto-save a staged item nobody touched (never in stock check)
-          if (id(g_state) == 2 && !checking && !id(g_touched) && as > 0 &&
-              now - id(g_stage_t) > (uint32_t) as * 1000UL) {
-            id(commit).execute();
+          const bool staged = id(g_state) == 2 && !checking;
+          // The item on screen saves by itself when its countdown ends (never in stock check). The
+          // countdown starts again with every key, and is longer once a key was pressed (see
+          // save_delay_s). It doesn't run when auto-save is off, when what was typed isn't valid
+          // (g_hold), when the item asks for more than there is, which Grocy would refuse, or while
+          // a field is open with nothing typed yet (someone is reading the date off the packet).
+          const bool counting = staged && as > 0 && !id(g_hold) && !(id(g_field) != 0 && id(g_entry).empty()) &&
+                                !grocy::lacking(id(g_known), id(g_tare), id(g_scan_mode), id(g_open), id(g_qty),
+                                                id(g_stock), id(g_opened));
+          // a scan is waiting its turn: start it, or first save the item that's in its way (as a
+          // scan does when it arrives while that item is on screen)
+          if (!id(g_pending).empty()) {
+            if (id(g_state) == 0) { id(next_pending).execute(); return; }
+            if (checking && !id(g_touched)) { id(commit).execute(); return; }
+            if (staged && !id(g_hold)) {
+              id(handle_key).execute(3);
+              id(next_pending).execute();
+              return;
+            }
+          }
+          if (counting && now - id(g_stage_t) > (uint32_t) grocy::save_delay_s(as, id(g_touched)) * 1000UL) {
+            // 1 is not a key: it closes the field that's open, then saves if what was typed is valid
+            if (id(g_touched)) id(handle_key).execute(1); else id(commit).execute();
+          }
+          // An item that won't save by itself (see above) and was then left: dropped after a while
+          // without a key, like a cancel. Otherwise the screen would stay on and nothing would
+          // refresh until someone came by.
+          else if (staged && !counting && now - id(g_last_act) > ${abandon_s} * 1000UL) {
+            ESP_LOGW("grocy", "%s was left on screen: not saved", id(g_name).c_str());
+            id(g_state) = 0; id(g_last_time) = now;
+            id(g_status) = "Not saved: left too long";
+            id(last_result).publish_state(id(g_name) + ": not saved (left too long)");
+            id(beep).execute("err:d=8,o=5,b=180:c,p,c");
+            id(g_flash_ok) = false;
+            id(g_flash_until) = now + 1500;
+            id(g_dirty) = true;
+            id(next_pending).execute();
           }
           // stock check: put the item away after 30 s untouched, 60 s if a count was started
           if (checking && now - id(g_last_act) > (id(g_touched) ? 60000UL : 30000UL)) {
@@ -1013,6 +1206,21 @@ interval:
           }
           // leave the name search after a minute without a touch or key
           if (id(g_state) == 4 && now - id(g_last_act) > 60000UL) id(close_search).execute();
+          // an amount typed before a scan that never came
+          if (!id(g_pre).empty() && id(g_state) == 0 && now - id(g_pre_t) > 15000UL) {
+            if (id(g_name) == "x" + id(g_pre)) { id(g_name) = "Scan an item"; id(g_status).clear(); }
+            id(g_pre).clear();
+            id(g_dirty) = true;
+          }
+          // the clock in the top bar, and the note on the overview that Grocy can't be reached
+          if (id(g_disp_on) && id(g_state) == 0) {
+            const auto t = id(sntp_clock).now();
+            const int minute = t.is_valid() ? t.hour * 60 + t.minute : -1;
+            if (minute != id(g_min)) { id(g_min) = minute; id(g_dirty) = true; }
+          }
+          static bool was_down = false;
+          const bool down = id(g_down) || !wifi::global_wifi_component->is_connected();
+          if (down != was_down) { was_down = down; id(g_dirty) = true; }
           // the "Undo ...?" question runs out
           if (id(g_undo_until) != 0 && (int32_t) (now - id(g_undo_until)) >= 0) {
             id(g_undo_until) = 0;
@@ -1040,43 +1248,73 @@ interval:
             id(backlight).turn_off().perform();
             id(g_disp_on) = false;
           }
-          // the "Saving in N s" countdown
-          else if (id(g_state) == 2 && !checking && !id(g_touched) && as > 0) {
-            id(g_dirty) = true;
+          // the "Saving in N s" countdown (only that line is redrawn)
+          else if (counting && id(g_state) == 2) {
+            id(g_hint_dirty) = true;
           }
 
   # Talking to Grocy in the background, one request at a time. Waiting saves go out whenever Grocy
   # answers; the rest only while nothing is on screen and nobody has touched the unit for a few
-  # seconds (reading a long answer freezes it briefly).
+  # seconds (reading the overview's long answer holds it up briefly).
   - interval: 1s
     then:
       - lambda: |-
           if (!id(g_ready) || id(g_going_off) || !wifi::global_wifi_component->is_connected()) return;
           const uint32_t now = millis();
-          if (id(g_down) && now - id(g_down_t) < 30000) return;     // Grocy was down: try every 30 s
+          if (!id(g_down)) id(g_down_n) = 0;
           // the last request hasn't come back yet
           if (id(transact).is_running() || id(lookup).is_running() || id(undo).is_running() ||
+              id(unit_factor).is_running() || id(verify).is_running() || id(verify_log).is_running() ||
               id(name_search).is_running() || id(stock_entries).is_running() ||
-              id(overview).is_running() || id(cache_step).is_running()) return;
+              id(overview).is_running() || id(cache_step).is_running() || id(changed).is_running()) return;
+          const bool quiet = id(g_state) == 0 && now - id(g_last_act) >= 4000;
+          // Grocy didn't answer last time: nothing goes out until it answers a small question
+          // ("when did your data last change?"). Asked at a quiet moment, as the unit stands still
+          // for the length of the timeout while Grocy's machine can't be reached at all: after
+          // 30 s, then less often (up to every 2 minutes). A scan asks Grocy too, see lookup_or_offline.
+          if (id(g_down)) {
+            const uint32_t wait = 30000UL * (uint32_t) std::max(1, std::min(id(g_down_n), 4));
+            if (quiet && now - id(g_down_t) >= wait) id(changed).execute();
+            return;
+          }
           // 1. saves that are waiting for Grocy, also while the unit is in use, so the list empties
           //    once Grocy is back (new saves wait behind them, to keep the order)
           if (!grocy::queue.empty()) {
-            id(g_down) = false;
             id(flush).execute();
             return;
           }
-          if (id(g_state) != 0 || now - id(g_last_act) < 4000) return;
-          // 2. the idle overview: every 5 minutes, and soon after a change (needs the clock for "in 2 days")
-          if (id(sntp_clock).now().is_valid() &&
-              (id(g_ov_t) == 0 || now - id(g_ov_t) > 300000UL || (id(g_ov_due) && now - id(g_ov_t) > 10000UL))) {
-            id(overview).execute();
+          if (!quiet) return;
+          // 2. has anything changed in Grocy? Asked once a minute (a few bytes); the overview and the
+          //    copies below are fetched again only when it has. If Grocy can't say, they go by the clock.
+          if (id(g_db_t) == 0 || now - id(g_db_t) > 60000UL) {
+            id(changed).execute();
             return;
           }
-          // 3. copies of Grocy's lists (storage places, products, barcodes): every 30 min, a page a second
-          if (id(g_cache_phase) == 0 && (id(g_cache_t) == 0 || now - id(g_cache_t) > 1800000UL)) {
+          const bool can_tell = !id(g_db_now).empty();
+          // 3. the idle overview: when Grocy's data changed, soon after a save here, on a new day
+          //    ("today" becomes "late") and at least once an hour (needs the clock for "in 2 days")
+          const auto t = id(sntp_clock).now();
+          if (t.is_valid()) {
+            const uint32_t age = now - id(g_ov_t);
+            const bool want = id(g_ov_t) == 0 || age > (can_tell ? 3600000UL : 300000UL) ||
+                              (id(g_ov_ok) && t.day_of_year != id(g_ov_day)) ||
+                              ((id(g_ov_due) || (can_tell && id(g_db_now) != id(g_db_ov))) &&
+                               age > (id(g_ov_fail) ? 300000UL : 10000UL));
+            if (want) {
+              // ask Grocy again first if the last answer is more than a few seconds old, so the
+              // overview is known to be at least as new as that answer
+              if (now - id(g_db_t) > 5000UL) id(changed).execute(); else id(overview).execute();
+              return;
+            }
+          }
+          // 4. copies of Grocy's lists (storage places, products, barcodes): at most every 30 min,
+          //    and only if Grocy's data changed since the last copy; a page a second
+          if (id(g_cache_phase) == 0 && (id(g_cache_t) == 0 || now - id(g_cache_t) > 1800000UL) &&
+              (!can_tell || id(g_db_now) != id(g_db_cache))) {
             id(g_cache_t) = now ? now : 1;
             id(g_cache_phase) = 1;
             id(g_cache_off) = 0;
+            id(g_db_copying) = id(g_db_now);
             grocy::PVec<grocy::Product>().swap(grocy::new_products);
             grocy::PVec<grocy::Barcode>().swap(grocy::new_barcodes);
           }
@@ -1095,40 +1333,51 @@ script:
           # read the pin itself, not a state that may be stale after a busy moment
           condition: { lambda: 'return gpio_get_level(GPIO_NUM_4) == 0;' }
           then:
-            - logger.log: { level: INFO, tag: grocy, format: "Rocker off: going to deep sleep" }
-            - lambda: 'id(g_going_off) = true;'   # no new requests; a save from now on is kept for later
-            # let a save or lookup that's on its way finish, so it's neither lost nor sent twice
-            - wait_until:
-                condition:
-                  lambda: 'return !id(transact).is_running() && !id(lookup).is_running() && !id(undo).is_running();'
-                timeout: 10s   # requests time out after 2 s (timeout: under http_request:)
-            - lambda: |-
-                // the item on screen would have saved itself: keep it with the waiting saves
-                if (id(g_state) == 2 && id(g_scan_mode) != 3 && !id(g_touched) && id(auto_save_n).state > 0) {
-                  ESP_LOGI("grocy", "Keeping the item on screen for later");
-                  id(commit).execute();
-                } else if (id(g_state) == 2) {
-                  ESP_LOGI("grocy", "Item on screen not saved (it was being changed)");
-                }
-                // still no answer from Grocy (shouldn't happen: requests time out after 2 s)
-                if (id(transact).is_running() && !grocy::sending_from_queue && grocy::queue_has_room(grocy::sending)) {
-                  ESP_LOGW("grocy", "No answer from Grocy yet: keeping %s for later", grocy::describe(grocy::sending).c_str());
-                  grocy::queue_save(grocy::sending);
-                }
-                id(next_pending).execute();         // a scan still waiting its turn
-            - light.turn_off: { id: mode_leds, transition_length: 0s }
-            - light.turn_off: { id: backlight, transition_length: 0s }
-            - lambda: 'id(g_disp_on) = false;'   # so the next wake turns the backlight back on
-            - delay: 200ms                 # let the LEDs latch black
-            - lambda: |-
-                // hold the backlight pin low while asleep, or it floats and the backlight may glow
-                gpio_reset_pin(GPIO_NUM_10);
-                gpio_set_direction(GPIO_NUM_10, GPIO_MODE_OUTPUT);
-                gpio_set_level(GPIO_NUM_10, 0);
-                gpio_hold_en(GPIO_NUM_10);
-                // saves still waiting for Grocy are already in RTC memory, which survives deep sleep
-                if (!grocy::queue.empty()) ESP_LOGI("grocy", "Keeping %u waiting save(s) through sleep", (unsigned) grocy::queue.size());
-            - deep_sleep.enter: sleeper
+            - if:
+                # rocker_sleeps false (the debug build): lights off, but the unit stays awake
+                condition: { lambda: 'return !${rocker_sleeps};' }
+                then:
+                  - logger.log: { level: WARN, tag: grocy, format: "Rocker off: staying awake (rocker_sleeps is false)" }
+                  - light.turn_off: { id: mode_leds, transition_length: 0s }
+                  - light.turn_off: { id: backlight, transition_length: 0s }
+                  - lambda: 'id(g_disp_on) = false;'   # so the next wake turns the backlight back on
+                else:
+                  - logger.log: { level: INFO, tag: grocy, format: "Rocker off: going to deep sleep" }
+                  - lambda: 'id(g_going_off) = true;'   # no new requests; a save from now on is kept for later
+                  # let a save or lookup that's on its way finish, so it's neither lost nor sent twice
+                  - wait_until:
+                      condition:
+                        lambda: 'return !id(transact).is_running() && !id(lookup).is_running() && !id(unit_factor).is_running() && !id(undo).is_running();'
+                      timeout: 10s   # a save gives up after save_timeout (8 s), a lookup after 2 s
+                  - lambda: |-
+                      // the item on screen would have saved itself: keep it with the waiting saves,
+                      // as it stands (1 is not a key: it saves if what was typed is valid)
+                      if (id(g_state) == 2 && id(g_scan_mode) != 3 && !id(g_hold) && id(auto_save_n).state > 0) {
+                        ESP_LOGI("grocy", "Keeping the item on screen for later");
+                        id(handle_key).execute(1);
+                      }
+                      if (id(g_state) == 2) ESP_LOGI("grocy", "Item on screen not saved");
+                      // still no answer from Grocy (shouldn't happen: the wait above outlasts save_timeout)
+                      if (id(transact).is_running() && !grocy::sending_from_queue && grocy::queue_has_room(grocy::sending)) {
+                        ESP_LOGW("grocy", "No answer from Grocy yet: keeping %s for later", grocy::describe(grocy::sending).c_str());
+                        grocy::queue_save(grocy::sending);
+                        grocy::sending.seq = grocy::queue.back().seq;    // from now on it's a waiting save being sent
+                        grocy::sending_from_queue = true;
+                      }
+                      id(next_pending).execute();         // a scan still waiting its turn
+                  - light.turn_off: { id: mode_leds, transition_length: 0s }
+                  - light.turn_off: { id: backlight, transition_length: 0s }
+                  - lambda: 'id(g_disp_on) = false;'   # so the next wake turns the backlight back on
+                  - delay: 200ms                 # let the LEDs latch black
+                  - lambda: |-
+                      // hold the backlight pin low while asleep, or it floats and the backlight may glow
+                      gpio_reset_pin(GPIO_NUM_10);
+                      gpio_set_direction(GPIO_NUM_10, GPIO_MODE_OUTPUT);
+                      gpio_set_level(GPIO_NUM_10, 0);
+                      gpio_hold_en(GPIO_NUM_10);
+                      // saves still waiting for Grocy are already in RTC memory and in flash
+                      if (!grocy::queue.empty()) ESP_LOGI("grocy", "Keeping %u waiting save(s) through sleep", (unsigned) grocy::queue.size());
+                  - deep_sleep.enter: sleeper
 
   # Runs the scanner setup by itself a few seconds after start-up and after the rocker goes on,
   # so it doesn't depend on the knob. It only writes to the scanner when its settings differ.
@@ -1281,10 +1530,16 @@ script:
             } else {
               id(g_scan_mode) = mm;
               id(g_touched) = true;
+              id(g_hold) = false;
+              id(g_stage_t) = millis();
               id(g_status).clear();
               if (mm != 2 && (id(g_field) == 1 || id(g_field) == 2)) { id(g_field) = 0; id(g_entry).clear(); }
               if (mm != 0) id(g_open) = false;
               if (old == 3) { id(g_qty) = 1; id(g_field) = 0; id(g_entry).clear(); }
+              // into or out of buying: an amount nobody changed follows (one scan's worth <-> 1)
+              if (mm == 2 && id(g_qty) == 1) id(g_qty) = id(g_step);
+              if (mm == 2 && id(g_price) < 0) id(g_price) = id(g_last_price);
+              if (old == 2 && mm != 2 && id(g_qty) == id(g_step)) id(g_qty) = 1;
               if (mm == 3) {                          // counting what's there
                 id(g_qty) = id(g_stock) < 0 ? 0 : id(g_stock);
                 id(g_field) = 0;
@@ -1315,10 +1570,13 @@ script:
                                 ((d < 0 && id(g_mode) == 0) || (d > 0 && id(g_mode) == 3));
             id(buzzer).play(at_end ? "end:d=32,o=5,b=250:c" : "tick:d=32,o=7,b=250:c");
           }
+          const bool was_dirty = id(g_dirty);          // a whole redraw was already due
           id(wake).execute();
 
           if (id(g_state) == 2 && id(g_field) != 0) {
             id(g_touched) = true;
+            id(g_hold) = false;
+            id(g_stage_t) = millis();
             id(g_status).clear();
             std::string &ent = id(g_entry);
             const int f = id(g_field);
@@ -1337,13 +1595,17 @@ script:
               auto now = id(sntp_clock).now();
               if (!now.is_valid()) { id(g_status) = "Clock not set yet"; id(g_dirty) = true; return; }
               int y, mo, dd;
-              if (!grocy::parse_ddmmyyyy(ent, y, mo, dd) && !grocy::parse_iso(id(g_bbd), y, mo, dd)) {
+              // start from what's typed (also "7" = in 7 days or "2510"), else from the date
+              // already set, else from the product's default
+              if (!grocy::parse_iso(grocy::entry_to_date(ent, now.year, now.month, now.day_of_month), y, mo, dd) &&
+                  !grocy::parse_iso(id(g_bbd), y, mo, dd)) {
                 const int start = id(g_def_bb) > 0 ? id(g_def_bb) : 0;
                 grocy::parse_iso(grocy::add_days(now.year, now.month, now.day_of_month, start), y, mo, dd);
               }
               ent = grocy::iso_to_ddmmyyyy(grocy::add_days(y, mo, dd, d));
             }
-            id(g_dirty) = true;
+            // only what's being typed changed: redraw that line alone
+            if (was_dirty) id(g_dirty) = true; else { id(g_dirty) = false; id(g_hint_dirty) = true; }
             return;
           }
           id(set_mode).execute(id(g_mode) + d);        // clamped: - … X … + … stock check
@@ -1387,21 +1649,29 @@ script:
   - id: next_pending
     then:
       - lambda: |-
-          if (id(g_state) != 0 || id(g_pending).empty()) return;
-          const std::string c = id(g_pending);
-          id(g_pending).clear();
-          if (!id(g_going_off)) { id(begin_scan).execute(c); return; }
-          // the unit is going to sleep: keep the scan as a save by barcode (1, in the current mode)
+          auto &pending = id(g_pending);
+          if (id(g_state) != 0 || pending.empty()) return;
+          if (!id(g_going_off)) {                      // the oldest one; the rest follow as each item finishes
+            const std::string c = pending.front();
+            pending.erase(pending.begin());
+            id(begin_scan).execute(c);
+            return;
+          }
+          // the unit is going to sleep: keep each scan as a save by barcode (1, in the current mode)
+          const std::vector<std::string> scans = pending;
+          pending.clear();
           if (id(g_mode) == 3) return;                 // a stock check saves nothing by itself
-          grocy::Save s;
-          s.action = id(g_mode);
-          s.code = c;
-          s.name = c;
-          for (const auto &b : grocy::barcodes) if (b.code == c.c_str()) { s.pid = b.pid; break; }
-          if (s.pid > 0) for (const auto &p : grocy::products) if (p.id == s.pid) { s.name = p.str(); break; }
-          if (!grocy::queue_has_room(s)) { ESP_LOGW("grocy", "No room to keep scan %s", c.c_str()); return; }
-          grocy::queue_save(s);
-          ESP_LOGI("grocy", "Kept scan %s for later (%u waiting)", c.c_str(), (unsigned) grocy::queue.size());
+          for (const std::string &c : scans) {
+            grocy::Save s;
+            s.action = id(g_mode);
+            s.code = c;
+            s.name = c;
+            for (const auto &b : grocy::barcodes) if (b.code == c.c_str()) { s.pid = b.pid; break; }
+            if (s.pid > 0) for (const auto &p : grocy::products) if (p.id == s.pid) { s.name = p.str(); break; }
+            if (!grocy::queue_has_room(s)) { ESP_LOGW("grocy", "No room to keep scan %s", c.c_str()); continue; }
+            grocy::queue_save(s);
+            ESP_LOGI("grocy", "Kept scan %s for later (%u waiting)", c.c_str(), (unsigned) grocy::queue.size());
+          }
 
   # 1) look the barcode up: product name, stock, unit, default best-before
   - id: lookup
@@ -1432,8 +1702,12 @@ script:
                     // stock figures after it.
                     JsonDocument filter;
                     for (const char *k : {"id", "name", "location_id", "default_best_before_days", "default_best_before_days_after_open",
-                                          "default_best_before_days_after_freezing", "default_best_before_days_after_thawing"})
+                                          "default_best_before_days_after_freezing", "default_best_before_days_after_thawing",
+                                          "enable_tare_weight_handling", "qu_id_stock", "qu_id_purchase"})
                       filter["product"][k] = true;
+                    for (const char *k : {"barcode", "amount", "qu_id"}) filter["product_barcodes"][0][k] = true;
+                    filter["last_price"] = true;
+                    filter["qu_conversion_factor_purchase_to_stock"] = true;
                     filter["stock_amount"] = true;
                     filter["stock_amount_opened"] = true;
                     filter["quantity_unit_stock"]["name"] = true;
@@ -1470,6 +1744,7 @@ script:
                       id(g_open_days) = as_int(p["default_best_before_days_after_open"]);
                       id(g_frz_days) = as_int(p["default_best_before_days_after_freezing"]);
                       id(g_thaw_days) = as_int(p["default_best_before_days_after_thawing"]);
+                      id(g_tare) = as_int(p["enable_tare_weight_handling"]) == 1;
                       id(g_cur_pid) = pid;
                       id(g_def_loc) = as_int(p["location_id"]);
                       id(g_def_frz) = as_int(l["is_freezer"]) == 1 || (l["is_freezer"].is<bool>() && l["is_freezer"].as<bool>());
@@ -1478,7 +1753,31 @@ script:
                       id(g_unit_pl) = unit_pl.empty() ? unit : unit_pl;
                       id(g_known) = have_stock;
                       id(g_cut) = !have_stock;
-                      id(stage_item).execute();
+                      // Buying: what one scan adds. As on Grocy's purchase page: the amount stored
+                      // with this barcode (else 1), in the barcode's unit (else the product's
+                      // purchase unit), turned into stock units. And the price paid last time.
+                      const int qu_stock = as_int(p["qu_id_stock"]), qu_buy = as_int(p["qu_id_purchase"]);
+                      float buy_factor = as_flt(doc["qu_conversion_factor_purchase_to_stock"]);
+                      if (!(buy_factor > 0)) buy_factor = 1;
+                      float amount = 1;
+                      int qu = qu_buy;
+                      if (id(g_pid) == 0) {
+                        for (JsonVariant b : doc["product_barcodes"].as<JsonArray>()) {
+                          if (!b["barcode"].is<const char*>() || strcasecmp(b["barcode"].as<const char*>(), id(g_code).c_str()) != 0) continue;
+                          if (as_flt(b["amount"]) > 0) amount = as_flt(b["amount"]);
+                          if (as_int(b["qu_id"]) > 0) qu = as_int(b["qu_id"]);
+                          break;
+                        }
+                      }
+                      id(g_qu_stock) = qu_stock;
+                      id(g_conv_qu) = 0;
+                      if (id(g_tare)) amount = 1;                                // weighed: the amount is typed
+                      else if (qu == qu_buy && qu != qu_stock) amount *= buy_factor;
+                      else if (qu != qu_stock && qu > 0 && qu_stock > 0) id(g_conv_qu) = qu;   // some other unit: ask Grocy
+                      id(g_step) = amount;
+                      const float last = as_flt(doc["last_price"]);
+                      id(g_last_price) = last > 0 ? last : -1;
+                      if (id(g_conv_qu) != 0) id(unit_factor).execute(); else id(stage_item).execute();
                       return;
                     }
                   } else {
@@ -1518,6 +1817,40 @@ script:
               - lambda: 'id(g_down) = true; id(g_down_t) = millis();'
               - script.execute: lookup_offline
 
+  # The barcode is in a unit that is neither the product's stock unit nor its purchase unit (a
+  # crate, say): ask Grocy how many stock units one of those is, then put the item on screen.
+  - id: unit_factor
+    then:
+      - http_request.get:
+          url: !lambda |-
+            return std::string("${grocy_url}/api/objects/quantity_unit_conversions_resolved?query%5B%5D=product_id%3D") +
+                   std::to_string(id(g_cur_pid)) + "&query%5B%5D=from_qu_id%3D" + std::to_string(id(g_conv_qu)) +
+                   "&query%5B%5D=to_qu_id%3D" + std::to_string(id(g_qu_stock));
+          request_headers:
+            GROCY-API-KEY: !secret grocy_reader__grocy_api_key
+            Accept: application/json
+          capture_response: true
+          max_response_buffer_size: 4096
+          on_response:
+            then:
+              - lambda: |-
+                  float factor = 0;
+                  if (response->status_code == 200) {
+                    JsonDocument filter;
+                    filter[0]["factor"] = true;
+                    JsonDocument doc;
+                    deserializeJson(doc, body, DeserializationOption::Filter(filter));
+                    JsonVariant f = doc[0]["factor"];
+                    factor = f.is<const char*>() ? (float) atof(f.as<const char*>()) : f.as<float>();
+                  }
+                  if (factor > 0) id(g_step) *= factor;
+                  else ESP_LOGW("grocy", "No conversion from unit %d to the stock unit for %s: counted as stock units",
+                                id(g_conv_qu), id(g_name).c_str());
+                  if (id(g_state) == 1) id(stage_item).execute();
+          on_error:
+            then:
+              - lambda: 'if (id(g_state) == 1) id(stage_item).execute();'
+
   # Put the looked-up item on screen, waiting to be saved
   - id: stage_item
     then:
@@ -1530,16 +1863,28 @@ script:
           id(g_field) = 0;
           id(g_entry).clear();
           id(g_touched) = false;
+          id(g_hold) = false;
           id(g_stage_t) = millis();
           id(g_status).clear();
           id(g_entries).clear();
           id(g_entries_due) = false;
+          if (!id(g_pre).empty()) {                   // an amount typed before the scan: that many
+            const float q = atof(id(g_pre).c_str());
+            if (q > 0) id(g_qty) = q;
+            id(g_pre).clear();
+          }
+          if (id(g_scan_mode) == 2) {                 // buying: of what one scan stands for, at last time's price
+            id(g_qty) *= id(g_step);
+            id(g_price) = id(g_last_price);
+          }
           if (id(g_scan_mode) == 3) {                 // stock check: start from what Grocy has
             id(g_qty) = id(g_stock) < 0 ? 0 : id(g_stock);
             id(g_entries_due) = id(g_stock) > 0 && id(g_cur_pid) > 0;
           }
           id(g_state) = 2; id(g_last_time) = millis();
-          id(beep).execute("st:d=32,o=6,b=200:c");
+          // more than there is in stock: it won't save by itself, so say so at once
+          const bool lacking = grocy::lacking(id(g_known), id(g_tare), id(g_scan_mode), false, id(g_qty), id(g_stock), id(g_opened));
+          id(beep).execute(lacking ? "err:d=8,o=5,b=180:c,p,c" : "st:d=32,o=6,b=200:c");
           id(wake).execute();
 
   # Grocy can't be reached: stage the item anyway, named from the copy of Grocy's lists if it's
@@ -1566,6 +1911,9 @@ script:
           id(g_open_days) = 0;
           id(g_frz_days) = 0;
           id(g_thaw_days) = 0;
+          id(g_tare) = false;
+          id(g_step) = 1;
+          id(g_last_price) = -1;
           id(g_cut) = false;
           id(g_def_loc) = 0;
           id(g_def_frz) = false;
@@ -1575,10 +1923,11 @@ script:
           id(stage_item).execute();
 
   # ── find a product by name (items with no readable barcode) ──
-  # Open: tap the screen or press A with nothing staged. Type with the keypad like an old
-  # phone (2 = abc, press again for b ...; 0 = space); the first 3 matching Grocy products
-  # show; A B C (or tap) picks one, # the first. D deletes a letter; D on an empty search,
-  # or a long knob press, closes it. The on-screen key map can be tapped as well.
+  # Open: tap the screen or press A with nothing staged. Press the key each letter is on, once
+  # (6455 = milk; 0 = space, between words in any order). Products with a word starting that
+  # way show as you type, three at a time; * shows the next three; A B C (or tap) picks one,
+  # # the first. D deletes a key; D on an empty search, or a long knob press, closes it. The
+  # on-screen key map can be tapped as well.
   - id: open_search
     then:
       - lambda: |-
@@ -1587,7 +1936,8 @@ script:
           id(g_query).clear();
           id(g_hit_ids).clear();
           id(g_hit_names).clear();
-          id(g_search_msg) = "Type 2 or more letters";
+          id(g_hit_page) = 0;
+          id(g_search_msg) = "One press per letter: 6455 = milk";
           id(g_search_due) = 0;
           id(wake).execute();
 
@@ -1616,6 +1966,7 @@ script:
           static const char *const KEYS[4] = {"123A", "456B", "789C", "*0#D"};
           id(handle_key).execute((int) KEYS[r][c]);
 
+  # a key in the name search: 27 close, 8 delete, '0' space, '1'-'9' the key itself, '*' next three
   - id: search_key
     parameters:
       k: int
@@ -1624,70 +1975,75 @@ script:
           if (id(g_state) != 4) return;
           id(wake).execute();
           if (k == 27) { id(close_search).execute(); return; }
+          if (k == '*') {
+            const int pages = ((int) id(g_hit_ids).size() + 2) / 3;
+            if (pages > 1) id(g_hit_page) = (id(g_hit_page) + 1) % pages;
+            return;
+          }
           std::string &q = id(g_query);
-          uint32_t wait = 500;
-          if (k >= 1002 && k <= 1009) {
-            // phone-style: 2 abc 3 def 4 ghi 5 jkl 6 mno 7 pqrs 8 tuv 9 wxyz; press again within 1 s for the next letter
-            static const char *const T9[10] = {"", "", "abc", "def", "ghi", "jkl", "mno", "pqrs", "tuv", "wxyz"};
-            const int d = k - 1000;
-            const int n = (int) strlen(T9[d]);
-            if (id(g_mt_key) == d && millis() - id(g_mt_t) < 1000 && !q.empty()) {
-              id(g_mt_idx) = (id(g_mt_idx) + 1) % n;
-              q.back() = T9[d][id(g_mt_idx)];
-            } else if (q.size() < 24) {
-              id(g_mt_idx) = 0;
-              q += T9[d][0];
-            }
-            id(g_mt_key) = d;
-            id(g_mt_t) = millis();
-            wait = 1100;                                 // let the letter settle before searching
-          } else {
-            id(g_mt_key) = -1;
-            if (k == 8) { if (!q.empty()) q.pop_back(); }
-            else if (k == 32) { if (!q.empty() && q.back() != ' ' && q.size() < 24) q += ' '; }
-            else if (q.size() < 24) q += (char) tolower(k);
-          }
-          std::string t = q;
-          while (!t.empty() && t.back() == ' ') t.pop_back();
-          if (t.size() >= 2) {
-            id(g_search_msg) = "Searching...";
-            id(g_search_due) = millis() + wait;         // wait for a pause in typing
-            if (id(g_search_due) == 0) id(g_search_due) = 1;
-          } else {
-            id(g_hit_ids).clear();
-            id(g_hit_names).clear();
-            id(g_search_msg) = "Type 2 or more letters";
-            id(g_search_due) = 0;
-          }
+          if (k == 8) { if (!q.empty()) q.pop_back(); }
+          else if (k == '0') { if (!q.empty() && q.back() != '0' && q.size() < 24) q += '0'; }
+          else if (k >= '1' && k <= '9') { if (q.size() < 24) q += (char) k; }
+          else return;
+          id(search_now).execute();
+
+  # Find what the keys pressed so far match. The unit's own copy of Grocy's product list is
+  # searched at once, on every key: no waiting, and accents don't matter (965 finds "Żółty
+  # ser"). Grocy is asked only if the copy isn't there yet (just switched on) or has nothing
+  # (a product added since the copy was made), and then after a short pause in typing.
+  - id: search_now
+    then:
+      - lambda: |-
+          std::string t = id(g_query);
+          while (!t.empty() && t.back() == '0') t.pop_back();
+          id(g_hit_ids).clear();
+          id(g_hit_names).clear();
+          id(g_hit_page) = 0;
+          id(g_search_due) = 0;
           id(g_dirty) = true;
+          if (t.empty()) { id(g_search_msg) = "One press per letter: 6455 = milk"; return; }
+          for (size_t n : grocy::find_products_t9(grocy::products, t, 30)) {
+            id(g_hit_ids).push_back(grocy::products[n].id);
+            id(g_hit_names).push_back(grocy::products[n].str());
+          }
+          if (!id(g_hit_ids).empty()) { id(g_search_msg).clear(); return; }
+          // as for a scan: don't wait for a Grocy that has just failed to answer
+          if (!wifi::global_wifi_component->is_connected() || (id(g_down) && millis() - id(g_down_t) < 20000)) {
+            id(g_search_msg) = grocy::products.empty() ? "Grocy unreachable: no product list yet" : "No product matches";
+            return;
+          }
+          id(g_search_msg) = "Asking Grocy...";
+          id(g_search_due) = millis() + 300;
+          if (id(g_search_due) == 0) id(g_search_due) = 1;
 
   - id: name_search
     mode: single
     then:
       - lambda: |-
           std::string t = id(g_query);
-          while (!t.empty() && t.back() == ' ') t.pop_back();
+          while (!t.empty() && t.back() == '0') t.pop_back();
           id(g_search_q) = t;
       - http_request.get:
-          # active products whose name contains the text, A-Z, first 3
+          # Active products with a word that starts with the first keys pressed, A-Z. Grocy
+          # can't tell which key a letter is on, so the question is a regular expression that
+          # lists the letters (see t9_regex); § is Grocy's "matches the regular expression".
           url: !lambda |-
-            return std::string("${grocy_url}/api/objects/products?query%5B%5D=") +
-                   grocy::url_encode("name~" + id(g_search_q)) +
-                   "&query%5B%5D=" + grocy::url_encode("active=1") + "&order=name&limit=3";
+            return std::string("${grocy_url}/api/objects/products?query%5B%5D=name%C2%A7") +
+                   grocy::url_encode(grocy::t9_regex(id(g_search_q), 1500)) +
+                   "&query%5B%5D=" + grocy::url_encode("active=1") + "&order=name&limit=40";
           request_headers:
             GROCY-API-KEY: !secret grocy_reader__grocy_api_key
             Accept: application/json
           capture_response: true
-          max_response_buffer_size: 16384
+          max_response_buffer_size: 49152
           on_response:
             then:
               - lambda: |-
                   if (id(g_state) != 4) return;
                   std::string t = id(g_query);
-                  while (!t.empty() && t.back() == ' ') t.pop_back();
-                  if (t != id(g_search_q)) return;       // typed on meanwhile: a newer search follows
-                  id(g_hit_ids).clear();
-                  id(g_hit_names).clear();
+                  while (!t.empty() && t.back() == '0') t.pop_back();
+                  // typed on meanwhile (search_now has dealt with that), or found in the copy after all
+                  if (t != id(g_search_q) || !id(g_hit_ids).empty()) return;
                   const int sc = response->status_code;
                   if (sc != 200) {
                     id(g_search_msg) = "Grocy error " + std::to_string(sc);
@@ -1702,31 +2058,41 @@ script:
                       id(g_search_msg) = "Unexpected answer from Grocy";
                       ESP_LOGW("search", "JSON error: %s", err.c_str());
                     } else {
+                      // Grocy went by the first keys only: check each name against all of them,
+                      // and put the names that start with what was typed first
+                      std::vector<std::pair<int, std::string>> best[2];
                       for (JsonVariant p : doc.as<JsonArray>()) {
                         JsonVariant v = p["id"];
                         const int pid = v.is<const char *>() ? atoi(v.as<const char *>()) : v.as<int>();
                         if (pid <= 0 || !p["name"].is<const char *>()) continue;
-                        id(g_hit_ids).push_back(pid);
-                        id(g_hit_names).push_back(p["name"].as<std::string>());
-                        if (id(g_hit_ids).size() >= 3) break;
+                        const std::string nm = p["name"].as<std::string>();
+                        const int r = grocy::t9_rank(grocy::fold(nm), t);
+                        if (r >= 0) best[r].push_back({pid, nm});
                       }
+                      for (const auto &b : best)
+                        for (const auto &h : b)
+                          if (id(g_hit_ids).size() < 30) { id(g_hit_ids).push_back(h.first); id(g_hit_names).push_back(h.second); }
                       id(g_search_msg) = id(g_hit_ids).empty() ? "No product matches" : "";
-                      ESP_LOGI("search", "'%s': %u match(es)", t.c_str(), (unsigned) id(g_hit_ids).size());
+                      ESP_LOGI("search", "Keys %s: %u match(es) from Grocy", t.c_str(), (unsigned) id(g_hit_ids).size());
                     }
                   }
                   id(g_dirty) = true;
           on_error:
             then:
               - lambda: |-
+                  id(g_down) = true;
+                  id(g_down_t) = millis();
                   id(g_search_msg) = "Grocy unreachable";
                   id(g_dirty) = true;
 
+  # pick one of the three matches on screen (0-2)
   - id: pick_hit
     parameters:
       row: int
     then:
       - lambda: |-
           if (id(g_state) != 4) return;
+          row += id(g_hit_page) * 3;
           if (row < 0 || row >= (int) id(g_hit_ids).size()) return;
           const int pid = id(g_hit_ids)[row];
           const std::string nm = id(g_hit_names)[row];
@@ -1750,17 +2116,22 @@ script:
     then:
       - lambda: |-
           const char k = (char) key;
+          // 1, 2 and 3 aren't keys. They act on the item on screen: 1 = its countdown ran out,
+          // 2 = its barcode was scanned again, 3 = the next item was scanned.
+          if (key < 8 && id(g_state) != 2) return;
+          const bool was_dirty = id(g_dirty);         // a whole redraw was already due
           id(wake).execute();
-          if (id(g_state) == 4) {                     // searching by name: keys type like a phone
+          if (id(g_state) == 4) {                     // searching by name: one key per letter
             if (k >= 'A' && k <= 'C') id(pick_hit).execute(k - 'A');      // A B C = result 1 2 3
             else if (k == '#') id(pick_hit).execute(0);                    // # = first result
             else if (k == 'D') id(search_key).execute(id(g_query).empty() ? 27 : 8);   // delete / close
-            else if (k == '0') id(search_key).execute(32);                 // space
-            else if (k >= '2' && k <= '9') id(search_key).execute(1000 + (k - '0'));   // letters
+            else id(search_key).execute(key);                              // 0-9, *
             return;
           }
           if (id(g_state) == 0) {
             id(g_idle_t) = millis();                   // keeps the message (not the overview) on screen
+            std::string &pre = id(g_pre);
+            bool show_pre = false;
             if (id(g_undo_until) != 0) {               // "Undo ...?   # = yes"
               id(g_undo_until) = 0;
               if (k == '#') id(undo).execute();
@@ -1768,6 +2139,16 @@ script:
             } else if (k == 'A') {
               id(open_search).execute();
               return;
+            } else if (((k >= '0' && k <= '9') || k == '*') && id(g_mode) != 3) {
+              // the amount first: "3", then scan (or find) the item. * is the decimal point.
+              if (k == '*') { if (pre.find('.') == std::string::npos && pre.size() < 4) pre += pre.empty() ? "0." : "."; }
+              else if (pre.size() < 5) pre += k;
+              show_pre = true;
+            } else if (k == 'D' && !pre.empty()) {
+              pre.pop_back();
+              show_pre = true;
+            } else if (!pre.empty()) {
+              show_pre = true;                         // # and the rest: the amount stays, waiting for the scan
             } else if (k == 'D') {
               if ((id(g_last_queued) && !grocy::queue.empty()) || !id(g_last_tx).empty()) {
                 id(g_status) = "Undo " + id(g_last_desc) + "?   # = yes";
@@ -1779,6 +2160,11 @@ script:
             } else {
               id(g_status) = "Scan an item first";
             }
+            if (show_pre) {
+              id(g_pre_t) = millis();
+              if (pre.empty()) { id(g_name) = "Scan an item"; id(g_status).clear(); }
+              else { id(g_name) = "x" + pre; id(g_status) = "Now scan the item   (D = delete)"; }
+            }
             id(g_dirty) = true;
             return;
           }
@@ -1786,7 +2172,19 @@ script:
             id(g_dirty) = true;
             return;
           }
+          // as things were, to tell at the end whether anything but the yellow line changed
+          const bool touched0 = id(g_touched), open0 = id(g_open);
+          const int f0 = id(g_field), loc0 = id(g_loc);
+          const float qty0 = id(g_qty), price0 = id(g_price);
+          const std::string bbd0 = id(g_bbd);
+          // more than there is in stock (or unopened): Grocy would refuse the save
+          auto lacking = [&]() -> bool {
+            return grocy::lacking(id(g_known), id(g_tare), id(g_scan_mode), id(g_open), id(g_qty), id(g_stock), id(g_opened));
+          };
+          const bool lacking0 = lacking();
           id(g_touched) = true;
+          id(g_hold) = false;
+          id(g_stage_t) = millis();                   // every key starts the countdown again
           id(g_status).clear();
           const bool purchase = id(g_scan_mode) == 2;
           const bool checking = id(g_scan_mode) == 3;
@@ -1872,10 +2270,51 @@ script:
               id(next_pending).execute();
             }
           } else if (k == '#') {
-            if (f != 0) finish();
-            else id(commit).execute();
+            if (f != 0) {
+              finish();
+            } else {
+              // more than there is: # uses (or opens) what there is. With nothing there, Grocy
+              // gets the save anyway and gives its own answer.
+              const float avail = grocy::takeable(id(g_stock), id(g_opened), id(g_open));
+              if (lacking() && avail > 0) id(g_qty) = avail;
+              id(commit).execute();
+            }
+          } else if (key == 1 || key == 3) {
+            // the countdown ran out (1) or the next item was scanned (3): save it as it stands
+            if (!finish()) {
+              id(g_hold) = true;                      // what's typed isn't valid: wait for a key
+            } else if (!lacking()) {
+              id(commit).execute();
+            } else if (key == 3) {
+              // more than there is, and nobody chose "use what's there": not saved, on to the next
+              const float avail = grocy::takeable(id(g_stock), id(g_opened), id(g_open));
+              id(g_status) = avail <= 0 ? std::string(id(g_open) ? "None unopened" : "Not in stock")
+                             : "Only " + grocy::num(avail) + (id(g_open) ? " unopened" : " in stock") + ": not saved";
+              id(g_state) = 0; id(g_last_time) = millis();
+              id(last_product).publish_state(id(g_name));
+              id(last_result).publish_state(id(g_name) + ": " + id(g_status));
+              id(beep).execute("err:d=8,o=5,b=180:c,p,c,p,c");
+              id(g_flash_ok) = false;
+              id(g_flash_until) = millis() + 1500;
+            }
+            // (1 and more than there is: it stays on screen, saying so, until a key or a long while)
+          } else if (key == 2) {
+            // its barcode was scanned again: one more (buying: one more scan's worth)
+            if (finish()) {
+              id(g_qty) += purchase ? id(g_step) : 1;
+              id(beep).execute("st:d=32,o=6,b=200:c");
+            }
           }
-          id(g_dirty) = true;
+          // the amount just became more than there is: it won't save by itself any more, so say so
+          if (id(g_state) == 2 && !lacking0 && lacking()) id(beep).execute("err:d=8,o=5,b=180:c,p,c");
+          // Typing in an open field changes the yellow line and nothing else: redraw only that,
+          // so keys aren't held up by a whole frame going to the screen. Anything else (a field
+          // opened or closed, a value set, the item saved or cancelled) redraws everything.
+          const bool hint_only = !was_dirty && touched0 && f0 != 0 && f == f0 && id(g_state) == 2 &&
+                                 id(g_qty) == qty0 && id(g_price) == price0 && id(g_bbd) == bbd0 &&
+                                 id(g_loc) == loc0 && id(g_open) == open0;
+          if (hint_only) { id(g_dirty) = false; id(g_hint_dirty) = true; }
+          else id(g_dirty) = true;
 
   # Save the staged item: send it to Grocy, or put it in the queue if Grocy can't be reached
   # (or if older saves are still waiting, so they go out in order).
@@ -1905,9 +2344,11 @@ script:
               if (id(g_loc_ids)[n] == id(g_loc)) loc_frz = id(g_loc_frz)[n];
             if (id(g_loc) != 0 && id(g_loc) != id(g_def_loc)) s.loc = id(g_loc);
             // into or out of the freezer: the product's "after freezing" or "after thawing"
-            // best-before, unless a date was typed
+            // best-before, unless a date was typed. A purchase that names a place always carries
+            // its date: given a freezer and no date, Grocy uses the "after freezing" days even
+            // when the product has none (0), which makes it due today instead of the "+7d" shown.
             const int eff = grocy::eff_bb_days(id(g_def_bb), id(g_frz_days), id(g_thaw_days), id(g_def_frz), loc_frz);
-            if (s.bbd.empty() && eff != id(g_def_bb)) {
+            if (s.bbd.empty() && (eff != id(g_def_bb) || (s.loc != 0 && id(g_known)))) {
               auto now = id(sntp_clock).now();
               if (eff == -1) s.bbd = "2999-12-31";
               else if (now.is_valid()) s.bbd = grocy::add_days(now.year, now.month, now.day_of_month, eff);
@@ -1916,9 +2357,11 @@ script:
           grocy::save_now = s;
           id(g_state) = 3;
           id(g_dirty) = true;
-          // Saves go to Grocy one at a time, oldest first: while others wait, this one waits too
+          // Saves go to Grocy one at a time, oldest first: while others wait, this one waits too.
+          // While Grocy isn't answering it waits as well, until a small request has shown Grocy is
+          // back (a save waits long for its answer, see save_timeout).
           const bool offline = id(g_going_off) || !wifi::global_wifi_component->is_connected() || !grocy::queue.empty() ||
-                               id(transact).is_running() || (id(g_down) && millis() - id(g_down_t) < 20000);
+                               id(transact).is_running() || id(g_down);
           if (offline) {
             id(enqueue).execute();
           } else {
@@ -1939,6 +2382,7 @@ script:
             id(beep).execute("err:d=8,o=5,b=180:c,p,c,p,c");
             id(g_flash_ok) = false;
           } else {
+            if (grocy::queue.empty()) id(g_sent_n) = 0;
             grocy::queue_save(s);
             id(g_last_queued) = true;
             id(g_last_tx).clear();
@@ -1963,16 +2407,164 @@ script:
     then:
       - lambda: |-
           if (grocy::queue.empty() || id(transact).is_running() || id(g_down) || id(g_going_off)) return;
+          if (id(verify).is_running() || id(verify_log).is_running()) return;
+          // The oldest one went out before and got no answer: it may have arrived. Look for it in
+          // Grocy's stock journal before sending it a second time.
+          if (id(g_unsure_seq) != 0) {
+            if (grocy::queue.front().seq == id(g_unsure_seq)) { id(verify).execute(); return; }
+            id(g_unsure_seq) = 0;                     // it left the queue some other way
+          }
           grocy::sending = grocy::queue.front();
           grocy::sending_from_queue = true;
           id(transact).execute();
+
+  # Did the save that got no answer reach Grocy after all? Two small questions: what time is it
+  # at Grocy's (its journal carries Grocy's own clock), then the newest rows of the stock journal.
+  # A row made since the save went out, for the same product, kind and amount, and not one of
+  # this unit's own answered saves, means it arrived: it is taken off the waiting saves instead
+  # of being sent again. If Grocy can't say, the save is sent again, as it always was.
+  # The note that a save is in doubt is kept in memory only: after a restart it is sent again.
+  - id: verify
+    then:
+      - http_request.get:
+          url: !lambda 'return std::string("${grocy_url}/api/system/time");'
+          request_headers:
+            GROCY-API-KEY: !secret grocy_reader__grocy_api_key
+            Accept: application/json
+          capture_response: true
+          max_response_buffer_size: 1024
+          on_response:
+            then:
+              - lambda: |-
+                  id(g_down) = false;
+                  std::string t;
+                  if (response->status_code == 200) {
+                    json::parse_json(body, [&t](JsonObject root) -> bool {
+                      if (root["time_local_sqlite3"].is<const char*>()) t = root["time_local_sqlite3"].as<std::string>();
+                      return true;
+                    });
+                  }
+                  const long long now_s = grocy::stamp_secs(t);
+                  if (now_s < 0) {
+                    ESP_LOGW("grocy", "Can't check Grocy's journal (no time from Grocy, answer %d): sending the save again",
+                             response->status_code);
+                    id(g_unsure_seq) = 0;
+                    return;
+                  }
+                  // rows from a few seconds before the save went out count
+                  id(g_unsure_cut) = now_s - (long long) ((millis() - id(g_unsure_t)) / 1000) - 5;
+                  id(verify_log).execute();
+          on_error:
+            then:
+              - lambda: 'id(g_down) = true; id(g_down_t) = millis();'
+
+  - id: verify_log
+    then:
+      - http_request.get:
+          url: !lambda |-
+            std::string u = "${grocy_url}/api/objects/stock_log?order=id%3Adesc&limit=30";
+            if (id(g_unsure_pid) > 0) u += "&query%5B%5D=product_id%3D" + std::to_string(id(g_unsure_pid));
+            return u;
+          request_headers:
+            GROCY-API-KEY: !secret grocy_reader__grocy_api_key
+            Accept: application/json
+          capture_response: true
+          max_response_buffer_size: 24576
+          on_response:
+            then:
+              - lambda: |-
+                  id(g_down) = false;
+                  const uint32_t seq = id(g_unsure_seq);
+                  if (seq == 0 || grocy::queue.empty() || grocy::queue.front().seq != seq) { id(g_unsure_seq) = 0; return; }
+                  const grocy::Save s = grocy::queue.front();
+                  id(g_unsure_seq) = 0;                   // either way the question is settled
+                  if (response->status_code != 200) {
+                    ESP_LOGW("grocy", "Can't check Grocy's journal (answer %d): sending %s again", response->status_code,
+                             grocy::describe(s).c_str());
+                    return;
+                  }
+                  auto as_int = [](JsonVariant v) -> int { return v.is<const char*>() ? atoi(v.as<const char*>()) : v.as<int>(); };
+                  auto as_flt = [](JsonVariant v) -> float { return v.is<const char*>() ? (float) atof(v.as<const char*>()) : v.as<float>(); };
+                  JsonDocument filter;
+                  for (const char *k : {"id", "product_id", "amount", "spoiled", "transaction_type", "undone", "transaction_id",
+                                        "row_created_timestamp"})
+                    filter[0][k] = true;
+                  JsonDocument doc;
+                  const DeserializationError err = deserializeJson(doc, body, DeserializationOption::Filter(filter));
+                  if (err && err != DeserializationError::IncompleteInput) {
+                    ESP_LOGW("grocy", "Can't read Grocy's journal (%s): sending %s again", err.c_str(), grocy::describe(s).c_str());
+                    return;
+                  }
+                  // what Grocy calls each kind of save in its journal
+                  static const char *const KIND[] = {"consume", "consume", "purchase", "product-opened", "inventory-correction"};
+                  // One save can make several rows (taken from several stock entries): add them up
+                  // per transaction. Rows are newest first.
+                  std::vector<std::pair<std::string, float>> sums;
+                  int top_id = 0;
+                  for (JsonVariant r : doc.as<JsonArray>()) {
+                    const int rid = as_int(r["id"]);
+                    if (rid > top_id) top_id = rid;
+                    if (rid <= id(g_log_id)) continue;                         // one of this unit's own answered saves
+                    if (as_int(r["undone"]) == 1) continue;
+                    if (!r["transaction_type"].is<const char*>() || strcmp(r["transaction_type"].as<const char*>(), KIND[s.action]) != 0) continue;
+                    if (s.action <= grocy::SPOILED && (as_int(r["spoiled"]) == 1) != (s.action == grocy::SPOILED)) continue;
+                    if (id(g_unsure_pid) > 0 && as_int(r["product_id"]) != id(g_unsure_pid)) continue;
+                    if (!r["row_created_timestamp"].is<const char*>() ||
+                        grocy::stamp_secs(r["row_created_timestamp"].as<const char*>()) < id(g_unsure_cut)) continue;
+                    const std::string tx = r["transaction_id"].is<const char*>() ? r["transaction_id"].as<std::string>() : std::to_string(rid);
+                    bool seen = false;
+                    for (auto &x : sums) if (x.first == tx) { x.second += as_flt(r["amount"]); seen = true; }
+                    if (!seen) sums.push_back({tx, as_flt(r["amount"])});
+                  }
+                  std::string tx;
+                  bool found = false;
+                  for (const auto &x : sums) {
+                    // a stock correction logs the difference, not the new total: any one since then is it
+                    if (s.action == grocy::INVENTORY || fabsf(fabsf(x.second) - s.qty) < 0.001f) { tx = x.first; found = true; break; }
+                  }
+                  if (!found) {
+                    ESP_LOGI("grocy", "%s isn't in Grocy's journal: sending it again", grocy::describe(s).c_str());
+                    return;
+                  }
+                  // It did arrive. The same as an answered waiting save (see transact).
+                  ESP_LOGW("grocy", "%s had reached Grocy after all (transaction %s): not sent again", grocy::describe(s).c_str(), tx.c_str());
+                  if (top_id > id(g_log_id)) id(g_log_id) = top_id;
+                  const bool newest = grocy::queue.back().seq == s.seq;
+                  grocy::unqueue(s.seq);
+                  if (newest && id(g_last_queued)) { id(g_last_tx) = tx; id(g_last_queued) = false; }
+                  id(g_ov_due) = true;
+                  id(g_sent_n) += 1;
+                  id(g_dirty) = true;
+                  id(last_result).publish_state(s.name + ": sent");
+                  const bool show = id(g_state) == 0 && millis() - id(g_last_act) > 4000;
+                  if (!grocy::queue.empty() || !show) {
+                    if (grocy::queue.empty()) id(g_sent_n) = 0;
+                    return;
+                  }
+                  id(g_status) = id(g_sent_n) > 1 ? "Sent " + std::to_string(id(g_sent_n)) + " waiting saves"
+                                                  : "Sent " + grocy::describe(s);
+                  id(g_sent_n) = 0;
+                  id(g_last_time) = millis();
+                  id(beep).execute("ok:d=16,o=6,b=200:c,g");
+                  id(g_flash_ok) = true;
+                  id(g_flash_until) = millis() + 900;
+          on_error:
+            then:
+              - lambda: |-
+                  id(g_down) = true;                    // still in doubt: asked again when Grocy is back
+                  id(g_down_t) = millis();
 
   # 2) send grocy::sending: consume, spoiled, purchase, open or a stock correction.
   #    Only one at a time (commit and flush check is_running before they start it).
   - id: transact
     mode: single
     then:
+      - lambda: 'id(g_send_t) = millis();'
       - http_request.post:
+          # A save that gets no answer in time is kept for later. It may have arrived all the
+          # same; the journal check settles that before it's sent again (see verify). Waiting a
+          # good while here keeps that from being needed often.
+          timeout: ${save_timeout}
           url: !lambda |-
             const grocy::Save &s = grocy::sending;
             static const char *const EP[] = {"/consume", "/consume", "/add", "/open", "/inventory"};
@@ -2024,10 +2616,16 @@ script:
                     {
                       JsonDocument filter;
                       filter[0]["transaction_id"] = true;
+                      filter[0]["id"] = true;
                       JsonDocument doc;
                       deserializeJson(doc, body, DeserializationOption::Filter(filter));
                       JsonVariant t = doc[0]["transaction_id"];
                       if (t.is<const char*>()) tx = t.as<std::string>();
+                      // the newest journal row this unit knows to be its own (see verify_log)
+                      for (JsonVariant r : doc.as<JsonArray>()) {
+                        const int rid = r["id"].is<const char*>() ? atoi(r["id"].as<const char*>()) : r["id"].as<int>();
+                        if (rid > id(g_log_id)) id(g_log_id) = rid;
+                      }
                     }
                     if (tx.empty()) ESP_LOGW("grocy", "No transaction id in Grocy's answer: this one can't be undone");
                     if (fl) {
@@ -2046,12 +2644,18 @@ script:
                         id(g_dirty) = true;
                         return;
                       }
-                      if (!show) {
+                      // Waiting saves go out one a second: no beep and flash for each. One
+                      // message when the last has gone, and none while the unit is in use.
+                      id(g_sent_n) += 1;
+                      if (!grocy::queue.empty() || !show) {
+                        if (grocy::queue.empty()) id(g_sent_n) = 0;
                         id(last_result).publish_state(s.name + ": sent");
                         id(g_dirty) = true;
                         return;
                       }
-                      id(g_status) = "Sent " + grocy::describe(s);
+                      id(g_status) = id(g_sent_n) > 1 ? "Sent " + std::to_string(id(g_sent_n)) + " waiting saves"
+                                                      : "Sent " + grocy::describe(s);
+                      id(g_sent_n) = 0;
                     } else {
                       id(g_last_tx) = tx;
                       id(g_last_queued) = false;
@@ -2086,11 +2690,25 @@ script:
                     id(g_down_t) = millis();
                     ESP_LOGW("grocy", "Grocy answered %d to %s: kept for later", sc, grocy::describe(s).c_str());
                     if (sc == 401 || sc == 403) ESP_LOGW("grocy", "Grocy refused the API key: check grocy_api_key");
+                    uint32_t kept = s.seq;                // its number among the waiting saves (0 = not kept)
+                    const int cur_pid = id(g_cur_pid);    // read now: enqueue may put the next scan on screen
                     if (fl) {
                       id(g_dirty) = true;
                     } else {
+                      const size_t before = grocy::queue.size();
                       grocy::save_now = s;
                       id(enqueue).execute();
+                      kept = grocy::queue.size() > before ? grocy::queue.back().seq : 0;
+                    }
+                    // A proxy in front of Grocy can say "error" or "timed out" for a save Grocy did
+                    // carry out: check the journal before sending it again.
+                    if (kept != 0 && (sc >= 500 || sc == 408)) {
+                      int pid = s.pid;
+                      if (pid == 0) for (const auto &b : grocy::barcodes) if (b.code == s.code.c_str()) { pid = b.pid; break; }
+                      if (pid == 0 && !fl) pid = cur_pid;
+                      id(g_unsure_seq) = kept;
+                      id(g_unsure_t) = id(g_send_t);
+                      id(g_unsure_pid) = pid;
                     }
                     return;
                   } else {
@@ -2107,6 +2725,7 @@ script:
                     if (fl) {                          // Grocy refused a waiting save: drop it, say so
                       if (!grocy::queue.empty() && grocy::queue.back().seq == s.seq) id(g_last_queued) = false;
                       grocy::unqueue(s.seq);
+                      if (grocy::queue.empty()) id(g_sent_n) = 0;
                       if (undoing) id(g_undo_seq) = 0;   // nothing left to undo
                       msg = "Not sent: " + grocy::describe(s) + ": " + msg;
                       ESP_LOGW("grocy", "%s", msg.c_str());
@@ -2139,12 +2758,28 @@ script:
               - lambda: |-
                   id(g_down) = true;
                   id(g_down_t) = millis();
-                  if (grocy::sending_from_queue) {      // still down: try again later
+                  const grocy::Save s = grocy::sending;
+                  const bool fl = grocy::sending_from_queue;
+                  uint32_t kept = s.seq;                // its number among the waiting saves (0 = not kept)
+                  const int cur_pid = id(g_cur_pid);    // read now: enqueue may put the next scan on screen
+                  if (fl) {                             // still down: try again later
                     ESP_LOGW("grocy", "Grocy still unreachable, %u save(s) waiting", (unsigned) grocy::queue.size());
                     id(g_dirty) = true;
                   } else {
-                    grocy::save_now = grocy::sending;
+                    const size_t before = grocy::queue.size();
+                    grocy::save_now = s;
                     id(enqueue).execute();              // don't lose it
+                    kept = grocy::queue.size() > before ? grocy::queue.back().seq : 0;
+                  }
+                  // No answer isn't "not received": Grocy may have been slow rather than away.
+                  // Before this save goes out again, its journal is checked (flush, verify).
+                  if (kept != 0) {
+                    int pid = s.pid;
+                    if (pid == 0) for (const auto &b : grocy::barcodes) if (b.code == s.code.c_str()) { pid = b.pid; break; }
+                    if (pid == 0 && !fl) pid = cur_pid;
+                    id(g_unsure_seq) = kept;
+                    id(g_unsure_t) = id(g_send_t);
+                    id(g_unsure_pid) = pid;
                   }
 
   # Undo the last save: drop it from the queue if it hasn't gone out, otherwise ask Grocy to undo
@@ -2178,6 +2813,9 @@ script:
           if (id(transact).is_running() && grocy::sending_from_queue && grocy::sending.seq == seq) {
             id(g_status) = "Grocy is slow: not undone";
             id(beep).execute("err:d=4,o=4,b=120:c");
+          } else if (seq == id(g_unsure_seq)) {  // it got no answer: it may be in Grocy, or not
+            id(g_status) = "Not sure it reached Grocy: try D again later";
+            id(beep).execute("err:d=4,o=4,b=120:c");
           } else if (grocy::unqueue(seq)) {      // it never reached Grocy
             if (grocy::queue.empty() || grocy::queue.back().seq < seq) id(g_last_queued) = false;
             id(g_status) = "Undone: " + id(g_undo_desc) + " (never sent)";
@@ -2188,11 +2826,23 @@ script:
           id(last_result).publish_state(id(g_status));
           id(g_idle_t) = millis();
           id(wake).execute();
+      - lambda: |-
+          // Grocy isn't answering: don't wait on it (the undo waits as long as a save does). Ask
+          // Grocy at the next quiet moment whether it's back, so that D can be tried again soon.
+          if (!id(g_undo_tx).empty() && id(g_down)) {
+            id(g_undo_tx).clear();
+            id(g_down_t) = millis() - 120000UL;
+            id(g_status) = "Grocy unreachable: not undone";
+            id(beep).execute("err:d=4,o=4,b=120:c");
+            id(g_idle_t) = millis();
+            id(wake).execute();
+          }
       - if:
           condition:
             lambda: 'return !id(g_undo_tx).empty();'
           then:
             - http_request.post:
+                timeout: ${save_timeout}   # as for a save: "no answer" should mean "not done"
                 url: !lambda 'return std::string("${grocy_url}/api/stock/transactions/") + grocy::url_encode(id(g_undo_tx)) + "/undo";'
                 request_headers:
                   GROCY-API-KEY: !secret grocy_reader__grocy_api_key
@@ -2273,6 +2923,54 @@ script:
             then:
               - lambda: 'id(g_down) = true; id(g_down_t) = millis(); id(g_dirty) = true;'
 
+  # Ask Grocy when its data last changed (a few bytes, once a minute while idle). The overview
+  # and the copies of Grocy's lists are fetched again only when the answer changes. It is also
+  # the question asked after Grocy stopped answering: nothing bigger, and no save, goes out
+  # until this one has been answered.
+  - id: changed
+    then:
+      - http_request.get:
+          url: !lambda 'return std::string("${grocy_url}/api/system/db-changed-time");'
+          request_headers:
+            GROCY-API-KEY: !secret grocy_reader__grocy_api_key
+            Accept: application/json
+          capture_response: true
+          max_response_buffer_size: 512
+          on_response:
+            then:
+              - lambda: |-
+                  const int sc = response->status_code;
+                  const uint32_t now = millis();
+                  id(g_db_t) = now ? now : 1;
+                  if (sc == 200) {
+                    std::string t;
+                    json::parse_json(body, [&t](JsonObject root) -> bool {
+                      if (root["changed_time"].is<const char*>()) t = root["changed_time"].as<std::string>();
+                      return true;
+                    });
+                    if (id(g_down)) ESP_LOGI("grocy", "Grocy is answering again");
+                    id(g_down) = false;
+                    id(g_db_now) = t;
+                  } else if (grocy::refused_for_good(sc)) {
+                    // Grocy answers, but not this question: carry on, refreshing by the clock
+                    if (!id(g_db_now).empty()) ESP_LOGW("grocy", "Grocy answered %d when asked what changed", sc);
+                    id(g_down) = false;
+                    id(g_db_now).clear();
+                  } else {
+                    // a server or proxy fault, or the API key refused: as good as unreachable
+                    ESP_LOGW("grocy", "Grocy answered %d: waiting for it", sc);
+                    if (sc == 401 || sc == 403) ESP_LOGW("grocy", "Grocy refused the API key: check grocy_api_key");
+                    id(g_down) = true;
+                    id(g_down_t) = now;
+                    id(g_down_n) += 1;
+                  }
+          on_error:
+            then:
+              - lambda: |-
+                  id(g_down) = true;
+                  id(g_down_t) = millis();
+                  id(g_down_n) += 1;
+
   # Idle overview: what's due soon (or past its date) and what's below its minimum stock
   - id: overview
     then:
@@ -2289,6 +2987,7 @@ script:
               - lambda: |-
                   id(g_ov_t) = millis();
                   id(g_down) = false;
+                  id(g_ov_fail) = true;                   // until it has been read (next try in 5 min)
                   if (response->status_code != 200) {
                     ESP_LOGW("grocy", "Overview: Grocy answered %d", response->status_code);
                     return;
@@ -2338,6 +3037,10 @@ script:
                   id(g_low) = low;
                   id(g_ov_ok) = true;
                   id(g_ov_due) = false;
+                  id(g_ov_fail) = false;
+                  id(g_db_ov) = id(g_db_now);            // as new as Grocy's data was when last asked
+                  id(g_ov_day) = now.is_valid() ? (int) now.day_of_year : -1;
+                  id(g_ov_at) = now.is_valid() ? (uint32_t) now.timestamp : 0;
                   ESP_LOGI("grocy", "Overview: %u due soon, %u below minimum (%u KB from Grocy)", (unsigned) due.size(),
                            (unsigned) low.size(), (unsigned) ((rd.total() + 512) / 1024));
                   if (id(g_dash)) id(g_dirty) = true;
@@ -2346,7 +3049,8 @@ script:
               - lambda: 'id(g_down) = true; id(g_down_t) = millis();'
 
   # Copies of Grocy's storage places, products and barcodes, one page per call (the 1 s interval
-  # calls it while the unit is idle). Used for accent-free search, offline names and the * key.
+  # calls it while the unit is idle, when Grocy's data changed since the last copy). Used for
+  # accent-free search, offline names and the * key.
   - id: cache_step
     then:
       - http_request.get:
@@ -2451,6 +3155,7 @@ script:
                       grocy::PVec<grocy::Product>().swap(grocy::new_products);
                       grocy::PVec<grocy::Barcode>().swap(grocy::new_barcodes);
                       id(g_cache_phase) = 0;
+                      id(g_db_cache) = id(g_db_copying);  // no new copy until Grocy's data changes again
                       ESP_LOGI("grocy", "Copied from Grocy: %u products, %u barcodes, %u storage places",
                                (unsigned) grocy::products.size(), (unsigned) grocy::barcodes.size(),
                                (unsigned) id(g_loc_ids).size());
