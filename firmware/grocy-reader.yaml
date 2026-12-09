@@ -55,6 +55,7 @@ substitutions:
   auto_save_s: "4"         # 0 = always wait for #
   dedupe_s: "3"            # repeat-scan window
   sleep_after_s: "120"
+  idle_brightness: "20"    # screen brightness (%) once nobody's using it; 0 = the screen goes dark
   due_soon_days: "3"       # idle screen: what's due within this many days
   abandon_s: "120"         # an item that won't save by itself (waiting for #, a bad date, not enough in stock) is dropped after this long
   save_timeout: "8s"       # how long a save may wait for Grocy's answer before it's kept for later
@@ -79,6 +80,8 @@ esphome:
       then:
         - lambda: |-
             id(g_ready) = true;
+            // full brightness: the backlight remembers its last level, which may be the idle one
+            id(backlight).turn_on().set_brightness(1.0f).perform();
             ESP_LOGI("grocy", "MAC address: %s", get_mac_address_pretty().c_str());
             if (std::string("${grocy_url}").back() == '/')
               ESP_LOGW("grocy", "grocy_url ends with a /: take it off (requests go to //api/... now)");
@@ -335,6 +338,7 @@ globals:
   - { id: g_idle_t,    type: uint32_t,    initial_value: "0" }   # last key message on the idle screen
   - { id: g_last_act,  type: uint32_t,    initial_value: "0" }
   - { id: g_disp_on,   type: bool,        initial_value: "true" }
+  - { id: g_dim,       type: bool,        initial_value: "false" } # not in use, but still showing (dimmed)
   - { id: g_ready,     type: bool,        initial_value: "false" }
   - { id: g_dirty,     type: bool,        initial_value: "false" }  # screen needs a redraw (done by the 60 ms interval)
   - { id: g_hint_dirty, type: bool,       initial_value: "false" }  # only the yellow line of a staged item changed
@@ -667,6 +671,23 @@ number:
     optimistic: true
     restore_value: true
     initial_value: ${sleep_after_s}
+
+  - platform: template
+    id: idle_bright_n
+    name: "Idle screen brightness"
+    icon: mdi:brightness-6
+    entity_category: config
+    unit_of_measurement: "%"
+    mode: slider
+    min_value: 0              # 0 = the screen goes dark
+    max_value: 100
+    step: 5
+    optimistic: true
+    restore_value: true
+    initial_value: ${idle_brightness}
+    on_value:
+      # changed while the screen is resting: show the new level at once
+      - lambda: 'if (id(g_ready) && !id(g_disp_on) && id(scanner_power).state) id(dim_screen).execute();'
 
   - platform: template
     id: dedupe_n
@@ -1220,7 +1241,7 @@ interval:
             id(g_dirty) = true;
           }
           // the clock in the top bar, and the note on the overview that Grocy can't be reached
-          if (id(g_disp_on) && id(g_state) == 0) {
+          if ((id(g_disp_on) || id(g_dim)) && id(g_state) == 0) {
             const auto t = id(sntp_clock).now();
             const int minute = t.is_valid() ? t.hour * 60 + t.minute : -1;
             if (minute != id(g_min)) { id(g_min) = minute; id(g_dirty) = true; }
@@ -1249,11 +1270,10 @@ interval:
           const bool dash = id(g_state) == 0 && id(g_ov_ok) && id(g_undo_until) == 0 &&
                             now - id(g_last_time) > 15000UL && now - id(g_idle_t) > 15000UL;
           if (dash != id(g_dash)) { id(g_dash) = dash; id(g_dirty) = true; }
-          // screen sleep: backlight off, mode light dimmed (never while something is staged)
+          // screen sleep: backlight dimmed (or off), mode light dimmed (never while something is staged)
           if (id(g_disp_on) && id(g_state) == 0 &&
               now - id(g_last_act) > (uint32_t) (id(sleep_n).state * 1000)) {
-            id(backlight).turn_off().perform();
-            id(g_disp_on) = false;
+            id(dim_screen).execute();
           }
           // the "Saving in N s" countdown (only that line is redrawn)
           else if (counting && id(g_state) == 2) {
@@ -1299,9 +1319,10 @@ interval:
           }
           const bool can_tell = !id(g_db_now).empty();
           // 3. the idle overview: when Grocy's data changed, soon after a save here, on a new day
-          //    ("today" becomes "late") and at least once an hour (needs the clock for "in 2 days")
+          //    ("today" becomes "late") and at least once an hour (needs the clock for "in 2 days").
+          //    Not while the screen is dark: it's fetched when the screen comes back on.
           const auto t = id(sntp_clock).now();
-          if (t.is_valid()) {
+          if (t.is_valid() && (id(g_disp_on) || id(g_dim))) {
             const uint32_t age = now - id(g_ov_t);
             const bool want = id(g_ov_t) == 0 || age > (can_tell ? 3600000UL : 300000UL) ||
                               (id(g_ov_ok) && t.day_of_year != id(g_ov_day)) ||
@@ -1351,7 +1372,7 @@ script:
                   - logger.log: { level: WARN, tag: grocy, format: "Rocker off: staying awake (rocker_sleeps is false)" }
                   - light.turn_off: { id: mode_leds, transition_length: 0s }
                   - light.turn_off: { id: backlight, transition_length: 0s }
-                  - lambda: 'id(g_disp_on) = false;'   # so the next wake turns the backlight back on
+                  - lambda: 'id(g_disp_on) = false; id(g_dim) = false;'   # so the next wake turns the backlight back on
                 else:
                   - logger.log: { level: INFO, tag: grocy, format: "Rocker off: going to deep sleep" }
                   - lambda: 'id(g_going_off) = true;'   # no new requests; a save from now on is kept for later
@@ -1378,7 +1399,7 @@ script:
                       id(next_pending).execute();         // a scan still waiting its turn
                   - light.turn_off: { id: mode_leds, transition_length: 0s }
                   - light.turn_off: { id: backlight, transition_length: 0s }
-                  - lambda: 'id(g_disp_on) = false;'   # so the next wake turns the backlight back on
+                  - lambda: 'id(g_disp_on) = false; id(g_dim) = false;'   # so the next wake turns the backlight back on
                   - delay: 200ms                 # let the LEDs latch black
                   - lambda: |-
                       // hold the backlight pin low while asleep, or it floats and the backlight may glow
@@ -1520,8 +1541,21 @@ script:
       - lambda: |-
           if (!id(g_ready)) return;
           id(g_last_act) = millis();
-          if (!id(g_disp_on)) { id(backlight).turn_on().perform(); id(g_disp_on) = true; }
+          if (!id(g_disp_on)) { id(backlight).turn_on().set_brightness(1.0f).perform(); id(g_disp_on) = true; }
+          id(g_dim) = false;
           id(g_dirty) = true;
+
+  # Nobody's using it: dim the screen to the idle brightness, so the overview and the clock stay
+  # readable, or switch it off if that is set to 0
+  - id: dim_screen
+    then:
+      - lambda: |-
+          const float b = id(idle_bright_n).state / 100.0f;
+          id(g_disp_on) = false;
+          id(g_dim) = b > 0;
+          if (b > 0) id(backlight).turn_on().set_brightness(b).set_transition_length(1000).perform();
+          else id(backlight).turn_off().perform();
+          if (id(g_dim)) id(g_dirty) = true;
 
   - id: set_mode
     parameters:

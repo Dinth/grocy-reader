@@ -53,7 +53,7 @@ Either way:
      for updates over Wi-Fi
    - `grocy_reader__ap_password`: fallback hotspot and web page password
 2. Check the `substitutions:` at the top: currency, timezone, and the starting values of the
-   settings (auto-save delay, screen sleep, repeat-scan window, "due soon" days). Those can be
+   settings (auto-save delay, screen sleep, idle brightness, repeat-scan window, "due soon" days). Those can be
    changed later on the device's web page without reflashing.
 3. Flash it over USB the first time. Use the port marked **USB**; that's also where the logs go.
    After that it updates over Wi-Fi (the rocker has to be on).

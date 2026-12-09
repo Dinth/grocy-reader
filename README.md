@@ -34,7 +34,7 @@ mode, and a GROW GM861 scanner pointing down from the bottom edge.
   into deep sleep; flick it back on and it's ready in a couple of seconds.
 - **Scanner mode** (detection or continuous, lamp on or only while reading) can be changed from
   the device's web page or by holding the knob.
-- **Settings on the web page**: auto-save delay, screen sleep, beeps, repeat-scan window.
+- **Settings on the web page**: auto-save delay, screen sleep and idle brightness, beeps, repeat-scan window.
 - Shows up in Home Assistant through the ESPHome API (last barcode, last product, mode, the
   settings), but doesn't need it.
 

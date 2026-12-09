@@ -120,7 +120,8 @@ and so does leaving it for 30 seconds.
 
 15 seconds after the last result the screen switches to an overview: on the left what's due
 within the next few days (or already past its date), on the right what's below its minimum stock
-in Grocy. It refreshes when something changes in Grocy (the unit asks once a minute), shortly
+in Grocy. It stays on screen, dimmed, for as long as nobody uses the unit (see
+[Turning it off](#turning-it-off)). It refreshes when something changes in Grocy (the unit asks once a minute), shortly
 after each save, and when the day changes. How many days count as "soon" is a setting. The time
 is in the top left corner. While Grocy can't be reached, a line at the bottom says so and from
 when the two lists are ("Grocy unreachable: this is from 14:05").
@@ -193,9 +194,11 @@ there's been no Wi-Fi for 15 minutes. What's on screen is kept with the waiting 
 
 It has to be on to update the firmware over Wi-Fi or to read its logs.
 
-The screen also goes dark by itself after 2 minutes of nothing (a setting). The mode light stays
-on at half brightness. A key, the knob, a touch or a scan wakes it. Wi-Fi dropping out or coming
-back doesn't.
+After 2 minutes of nothing (a setting) the screen dims to the idle brightness (20 %, also a
+setting), so the overview and the time stay readable from across the room. Set the idle
+brightness to 0 and the screen goes dark instead; the overview is then not fetched until the
+screen is back on. The mode light stays on at half brightness. A key, the knob, a touch or a scan
+brings the screen back to full brightness. Wi-Fi dropping out or coming back doesn't.
 
 ## Scanner settings
 
@@ -222,7 +225,8 @@ On the device's web page, remembered after a restart, no reflash needed:
 | Setting | Default | |
 |---|---|---|
 | Auto-save delay | 4 s | 0 = always wait for `#` |
-| Screen sleep after | 120 s | |
+| Screen sleep after | 120 s | When the screen dims |
+| Idle screen brightness | 20 % | How bright it stays after that; 0 = dark |
 | Repeat-scan window | 3 s | How long a barcode has to be out of view before it counts again |
 | Idle screen: due within | 3 days | What counts as "due soon" on the overview |
 | Beeps | on | All sounds (except Test beep) |
